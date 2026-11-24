@@ -1,4 +1,4 @@
-"""Canonical tensor names and the architecture facts editing needs, read from a Gemma 4 config.json.
+"""Canonical tensor names and the architecture facts editing needs, read from a config.json (Gemma 4 or Qwen3.5).
 
 Canonical names follow the Hugging Face checkpoint of Gemma4ForConditionalGeneration:
 
@@ -8,6 +8,10 @@ Canonical names follow the Hugging Face checkpoint of Gemma4ForConditionalGenera
 
 Each backend maps them to its own parameter names (MLX: `language_model.model.layers...`; a text-only
 Gemma4ForCausalLM checkpoint: `model.layers...`).
+
+Qwen3.5 (`model_type` qwen3_5; Qwen3.8-27B uses the same type) has the same decoder names with two differences: only its
+full-attention layers have `self_attn` (the others have `linear_attn`, Gated DeltaNet, which is not editable here), and
+the unembedding is a separate `lm_head.weight`. There `post_attention_layernorm` is the norm BEFORE the MLP.
 """
 
 from __future__ import annotations
@@ -40,14 +44,38 @@ def parse_module(name: str) -> tuple[int, str]:
     return int(m.group(1)), m.group(2).split(".")[1]
 
 
+def detect_arch(cfg: dict) -> str:
+    """"qwen3_5" for dense Qwen3.5-type configs, "gemma4" for everything else (as before: the Gemma 4 loaders then accept
+    or refuse it). Raises for the mixture-of-experts Qwen3.5, which is not supported."""
+    types = {cfg.get("model_type"), (cfg.get("text_config") or {}).get("model_type")}
+    if types & {"qwen3_5_moe", "qwen3_5_moe_text"}:
+        raise ValueError("Qwen3.5 mixture-of-experts models are not supported")
+    if types & {"qwen3_5", "qwen3_5_text"}:
+        t = cfg.get("text_config") or cfg
+        if t.get("num_experts"):
+            raise ValueError("Qwen3.5 mixture-of-experts models are not supported")
+        return "qwen3_5"
+    return "gemma4"
+
+
+def read_config(cfg: dict | str | Path) -> dict:
+    """A config dict as is, or the config.json of a path (directory or file)."""
+    if isinstance(cfg, dict):
+        return cfg
+    p = Path(cfg)
+    return json.loads((p / "config.json" if p.is_dir() else p).read_text())
+
+
 def canonical(name: str) -> str:
     """Accept a few spellings (MLX's, a text-only checkpoint's, without .weight) and return the canonical name."""
     n = name
+    if n.removesuffix(".weight") in ("lm_head", "language_model.lm_head"):
+        return "lm_head.weight"
     for p in ("language_model.model.", "model.language_model.", "language_model.", "model."):
         if n.startswith(p):
             n = n[len(p):]
             break
-    if not (n.endswith(".weight") or n.endswith("layer_scalar")):
+    if not n.endswith((".weight", "layer_scalar", ".A_log", ".dt_bias")):
         n += ".weight"
     return PREFIX + n
 
@@ -59,7 +87,7 @@ def file_stem(name: str) -> str:
 
 @dataclass
 class ModelSpec:
-    """Architecture facts of a Gemma 4 text model (from config.json; no weights needed)."""
+    """Architecture facts of a Gemma 4 or Qwen3.5 text model (from config.json; no weights needed)."""
 
     n_layers: int
     hidden: int
@@ -77,12 +105,13 @@ class ModelSpec:
     tie_embeddings: bool = True
     rms_eps: float = 1e-6
     kv_source: list[int] = field(default_factory=list)
+    arch: str = "gemma4"
 
     @classmethod
     def from_config(cls, cfg: dict | str | Path) -> "ModelSpec":
-        if not isinstance(cfg, dict):
-            p = Path(cfg)
-            cfg = json.loads((p / "config.json" if p.is_dir() else p).read_text())
+        cfg = read_config(cfg)
+        if detect_arch(cfg) == "qwen3_5":
+            return cls._from_qwen(cfg)
         t = cfg.get("text_config") or cfg
         n = t["num_hidden_layers"]
         types = t.get("layer_types") or [("full_attention" if (i + 1) % 6 == 0 else "sliding_attention") for i in range(n)]
@@ -105,6 +134,40 @@ class ModelSpec:
                    softcap=t.get("final_logit_softcapping"), tie_embeddings=bool(cfg.get("tie_word_embeddings", t.get("tie_word_embeddings", True))),
                    rms_eps=float(t.get("rms_norm_eps", 1e-6)), kv_source=src)
 
+    @classmethod
+    def _from_qwen(cls, cfg: dict) -> "ModelSpec":
+        t = cfg.get("text_config") or cfg
+        n = t["num_hidden_layers"]
+        every = int(t.get("full_attention_interval") or 4)
+        rule = ["full_attention" if (i + 1) % every == 0 else "linear_attention" for i in range(n)]
+        types = list(t.get("layer_types") or rule)
+        if types != rule:  # mlx_lm builds its layers from full_attention_interval alone
+            raise ValueError(f"layer_types do not follow full_attention_interval={every}")
+        hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
+        return cls(n_layers=n, hidden=t["hidden_size"], intermediate=[t["intermediate_size"]] * n,
+                   n_heads=t["num_attention_heads"], n_kv_heads=t["num_key_value_heads"], head_dim=hd, global_head_dim=hd,
+                   layer_types=types, sliding_window=0, n_kv_shared=0, hidden_per_layer=0, vocab=t["vocab_size"],
+                   softcap=None, tie_embeddings=bool(cfg.get("tie_word_embeddings", t.get("tie_word_embeddings", False))),
+                   rms_eps=float(t.get("rms_norm_eps", 1e-6)), kv_source=list(range(n)), arch="qwen3_5")
+
+    @property
+    def post_norm(self) -> bool:
+        """Does a norm sit between a block's output and the residual (Gemma 4)? Qwen3.5 adds the output as is."""
+        return self.arch == "gemma4"
+
+    @property
+    def pre_mlp_norm(self) -> str:
+        """Name of the norm whose output gate_proj / up_proj read."""
+        return "pre_feedforward_layernorm" if self.arch == "gemma4" else "post_attention_layernorm"
+
+    @property
+    def unembed_name(self) -> str:
+        return PREFIX + "embed_tokens.weight" if self.arch == "gemma4" or self.tie_embeddings else "lm_head.weight"
+
+    def has_self_attn(self, layer: int) -> bool:
+        """False on Qwen3.5's Gated DeltaNet layers (`linear_attn`), which have no q/k/v/o projections."""
+        return self.layer_types[layer] != "linear_attention"
+
     @property
     def first_kv_shared(self) -> int:
         return self.n_layers - self.n_kv_shared
@@ -124,9 +187,12 @@ class ModelSpec:
         if not 0 <= layer < self.n_layers:
             raise ValueError(f"layer {layer} out of range")
         hd, H = self.layer_head_dim(layer), self.hidden
+        if proj in ATTN_PROJ and not self.has_self_attn(layer):
+            raise ValueError(f"layer {layer} is a linear-attention layer: it has no {proj}")
+        q_out = self.n_heads * hd * (2 if self.arch == "qwen3_5" else 1)  # Qwen3.5's q_proj also computes the output gate
         if proj in ("k_proj", "v_proj") and not self.has_kv(layer):
             raise ValueError(f"layer {layer} is KV-shared: it has no {proj}")
-        return {"q_proj": (self.n_heads * hd, H), "k_proj": (self.n_kv_heads * hd, H), "v_proj": (self.n_kv_heads * hd, H),
+        return {"q_proj": (q_out, H), "k_proj": (self.n_kv_heads * hd, H), "v_proj": (self.n_kv_heads * hd, H),
                 "o_proj": (H, self.n_heads * hd), "gate_proj": (self.intermediate[layer], H),
                 "up_proj": (self.intermediate[layer], H), "down_proj": (H, self.intermediate[layer])}[proj]
 
@@ -134,7 +200,7 @@ class ModelSpec:
         """Every decoder-layer linear that exists in this model (E4B: 258)."""
         out = []
         for i in range(self.n_layers):
-            for p in ATTN_PROJ:
+            for p in ATTN_PROJ if self.has_self_attn(i) else ():
                 if p in ("k_proj", "v_proj") and not self.has_kv(i):
                     continue
                 out.append(module_name(i, p))

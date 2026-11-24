@@ -93,6 +93,43 @@ edit (layer 41 `down_proj`, rank 2).
 
 The raw outputs of these runs stay with the study; they contain competition task text and are not in this repository.
 
+## Qwen3.5-9B, 2026-11-25 (MLX backend)
+
+Branch `qwen35-backend`, uncommitted at the time. Qwen/Qwen3.5-9B revision c202236, checksums equal to Hugging Face's.
+Apple M4 Max 48 GB, mlx 0.32.4, mlx-lm 0.32.2, bf16; reference: transformers 5.20.2, torch 2.15.0, CPU, bf16.
+Script: `scripts/validate_qwen.py` (mlx, torch, compare). Prompts: three short chats (thinking off) and 1,200 tokens of
+reference text.
+
+| Check | Result |
+|---|---|
+| MLX vs transformers, 1,200 tokens | actual next tokens: median difference 0.0007 nats, p99 0.16, max 0.24; KL 0.0006 per token; top-1 99.3 %; NLL 1.0143 vs 1.0149 |
+| MLX vs transformers, short chats (27-31 tokens) | median 0.002-0.005, max 0.15; KL 0.001; top-1 100 %, 100 %, 96 % (1 of 28 positions) |
+| Chat template, thinking off | `render_chat` equals transformers' `apply_chat_template`, 3 of 3 |
+| `capture` vs native, one pass | at most 4e-6; weak evidence, both call the same modules |
+| `capture` vs chunked cached prefill, 5,000 tokens (repeated text) | top-1 63 of 63, but actual tokens differ by up to 1.7 nats, whole row up to 3.2 |
+| Cached greedy decode vs full forward | 70 of 70 tokens |
+| Tail prediction, layer 31 | shifts up to 1.6, 5.5 and 10.0: error median 0.02, max 0.08-0.10 (bf16 rounding) |
+| Edit restore | weights and log-probs bit for bit |
+| Speed, memory | 64 tokens in 2.4 s (about 27 tokens/s, short prompt); 17.9 GB active, 23.5 GB peak (full log-probs at 1,200 positions) |
+
+**Long prompts.** Log-probs depend on how the prompt is split into prefill chunks. Against transformers on a 5,000-token
+(repeated) and a 2,708-token text, last 63 positions, MLX in one pass and in chunks of 256-2,048 are all similarly far from
+it: KL 0.0005-0.0021 (5,000) and 0.0012-0.0015 (2,708) per token, top-1 98-100 %, and the default chunk (2,048) is the
+closest on both. So chunking is not less accurate than one pass; the spread looks like bf16 rounding (cause not
+proven). It is not small for unlikely tokens: at one position the actual next token has log-prob -5.0 in transformers and
+-3.2 to -6.7 across the MLX variants. On the 2,708-token text the actual tokens differ by at most 0.15. Compare arms on the
+same prompt and `prefill_chunk`, and treat margins of unlikely tokens on long repetitive prompts as uncertain by nats.
+Prompts under 2,048 tokens use one chunk for everything but the last position.
+
+**End to end.** One small `evaluate` run (8 contrast targets, 3 generated keep cases, 2 draws, 1 control, side effects) with
+a gate + direction edit in layer 31 ran through: 7 s for base and arms, 11 s for side effects. The edit was fitted on the
+same 8 prompts, so its PASS says nothing about generalisation. The real tokenizer has no `<bos>`, `<eos>` or
+`<turn|>`; generation stops at `<|im_end|>` and `<|endoftext|>`. `second_moment` (48 positions, layer 20) gave the
+12,288 x 12,288 matrix (1.21 GB) in 0.7 s.
+
+Not run on Qwen: `kv_update` / `residual_write_value` on the real model, PEFT export, `weightprog` CLI commands, an edit
+judged on holdout cases, any other Qwen3.5 size, any quantised checkpoint.
+
 ## What is untested on the real model
 
 - MPS (torch on Apple GPUs): tested on CPU only.

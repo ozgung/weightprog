@@ -102,8 +102,8 @@ weightprog tiny /tmp/tiny                                                      #
 
 ## Other models
 
-weightprog supports dense Gemma 4 models; only E4B is checked on the real model, and mixture-of-experts models are
-not supported. The evaluation, the edit format and the linear algebra are model-independent; the backends and some
+weightprog supports dense Gemma 4 models (only E4B is checked on the real model) and, on MLX, dense Qwen3.5 models (only
+the 9B is checked); mixture-of-experts models are not supported. The evaluation, the edit format and the linear algebra are model-independent; the backends and some
 constructors are Gemma-specific. What another model would need: [docs/other-models.md](docs/other-models.md).
 
 ## Where it came from

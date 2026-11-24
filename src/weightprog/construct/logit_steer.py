@@ -53,6 +53,7 @@ class LogitPath:
     E_rows: Callable[[Sequence[int]], np.ndarray]  # token ids -> unembedding rows [n, H]
     softcap: float | None = None
     eps: float = 1e-6
+    post_norm: bool = True        # False (Qwen3.5): down_proj's output is added to the residual as is; w_post = 1, scalar = 1
 
     @classmethod
     def from_weights(cls, get: Callable[[str], np.ndarray], layer: int, softcap: float | None, eps: float = 1e-6,
@@ -68,13 +69,21 @@ class LogitPath:
     @classmethod
     def from_backend(cls, be, layer: int) -> "LogitPath":
         """Unembedding rows are read on demand (`be.read_rows`), never the whole [vocab, hidden] table."""
-        name = PRE + "embed_tokens.weight"
+        name = be.spec.unembed_name
         rows = (lambda ids: be.read_rows(name, list(ids)).astype(np.float64)) if hasattr(be, "read_rows") else None
+        if not be.spec.post_norm:
+            w_final = np.asarray(be.read_weight(PRE + "norm.weight"), dtype=np.float64)
+            if rows is None:
+                E = np.asarray(be.read_weight(name), dtype=np.float64)
+                rows = lambda ids: E[np.asarray(ids)]  # noqa: E731
+            return cls(layer, np.ones_like(w_final), w_final, 1.0, rows, None, be.spec.rms_eps, post_norm=False)
         return cls.from_weights(be.read_weight, layer, be.spec.softcap, be.spec.rms_eps, rows=rows)
 
     @classmethod
     def from_reader(cls, reader, spec, layer: int) -> "LogitPath":
         """From a SafetensorsReader (no model load; unembedding rows read on demand)."""
+        if not spec.post_norm:  # a Hugging Face Qwen3.5 file stores its norms as weight - 1
+            raise NotImplementedError("from_reader supports Gemma 4 only; use LogitPath.from_backend")
         return cls.from_weights(reader.get, layer, spec.softcap, spec.rms_eps,
                                 rows=lambda ids: reader.rows(PRE + "embed_tokens.weight", ids).astype(np.float64))
 
@@ -118,6 +127,9 @@ def residual_write_direction(be, layer: int, r: np.ndarray, block: str = "mlp") 
     Caution: dividing by w_post inflates the dimensions where it is tiny (down to about 0.001 on E4B), and the norm then
     rescales the whole output, so a large write lands mostly elsewhere. For kv_update values that must move the
     residual by a given amount, use `residual_write_value`, which solves under the norm constraint."""
+    if not be.spec.post_norm:  # no post-norm: the output direction is the residual direction
+        u = np.asarray(r, dtype=np.float64)
+        return u / np.linalg.norm(u)
     norm = "post_feedforward_layernorm" if block == "mlp" else "post_attention_layernorm"
     w = be.read_weight(f"{PRE}layers.{layer}.{norm}.weight").astype(np.float64)
     u = np.asarray(r, dtype=np.float64) / np.where(np.abs(w) < 1e-6, 1e-6, w)
@@ -172,6 +184,8 @@ def residual_write_value(be, layer: int, mlp_out: np.ndarray, delta: np.ndarray)
     size); dividing by w_post had given 0.11 at layer 35."""
     mo = np.atleast_2d(np.asarray(mlp_out, dtype=np.float64))
     dl = np.broadcast_to(np.asarray(delta, dtype=np.float64), mo.shape)
+    if not be.spec.post_norm:  # no post-norm, no scalar: the residual moves by exactly what down_proj adds
+        return dl.copy()
     w = be.read_weight(f"{PRE}layers.{layer}.post_feedforward_layernorm.weight").astype(np.float64)
     names = set(be.weight_names())
     sk = f"{PRE}layers.{layer}.layer_scalar"
@@ -268,7 +282,7 @@ class TailState:
         """Residual after layer L (post scalar) with `delta` [P, H] added to down_proj's output."""
         eps = self.path.eps
         m = self.mlp_out() if delta is None else self.mlp_out() + delta
-        h = self.resid_mid + rms_norm(m, self.path.w_post, eps)
+        h = self.resid_mid + (rms_norm(m, self.path.w_post, eps) if self.path.post_norm else m)
         if self.pli is not None:
             g = gelu_tanh(h @ self.pl_gate.T) * self.pli
             h = h + rms_norm(g @ self.pl_proj.T, self.pl_norm, eps)
@@ -309,7 +323,7 @@ def predict_logit_shift(state: TailState, edit: ModuleEdit, token_ids: Sequence[
     p, eps = state.path, state.path.eps
     m = state.mlp_out()
     h = state.final_hidden()
-    rms_m = np.sqrt((m * m).mean(-1, keepdims=True) + eps)
+    rms_m = np.sqrt((m * m).mean(-1, keepdims=True) + eps) if p.post_norm else 1.0
     rms_h = np.sqrt((h * h).mean(-1, keepdims=True) + eps)
     Er = p.E_rows(list(token_ids)).astype(np.float64)
     raw = (d * (p.w_final * p.w_post)[None, :]) @ Er.T * (p.scalar / (rms_m * rms_h))
@@ -324,4 +338,5 @@ def unit_gain(state: TailState) -> np.ndarray:
     scaled by alpha moves the logits by about alpha * gain * gate (before the softcap's slope)."""
     eps = state.path.eps
     m, h = state.mlp_out(), state.final_hidden()
-    return state.path.scalar / (np.sqrt((m * m).mean(-1) + eps) * np.sqrt((h * h).mean(-1) + eps))
+    rms_m = np.sqrt((m * m).mean(-1) + eps) if state.path.post_norm else 1.0  # no post-norm: 1 / rms(h)
+    return state.path.scalar / (rms_m * np.sqrt((h * h).mean(-1) + eps))

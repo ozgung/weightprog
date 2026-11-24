@@ -51,7 +51,7 @@ from .backends import SERVED, Sampling, get_backend, seed_of
 from .stats import bootstrap_clustered_ci, mean, sign_test
 from .target import Case, cut_at_stop, judge
 
-STOP_TOKENS = ("<eos>", "<turn|>")
+STOP_TOKENS = ("<eos>", "<turn|>", "<|im_end|>", "<|endoftext|>")  # Gemma 4, then Qwen; a tokenizer without a token skips it
 
 
 def open_model(model_dir: str | Path, backend: str = "auto", dtype: str = "bfloat16", device: str | None = None):

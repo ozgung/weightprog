@@ -55,6 +55,7 @@ def _sliding_attention(mx, q, k, v, window: int, scale: float = 1.0):
 
 class MLXBackend(BackendBase):
     name = "mlx"
+    arch = "gemma4"
 
     def __init__(self, model_dir: str | Path | None = None, dtype: str | None = "bfloat16", device: str | None = None):
         self.model = None
@@ -72,11 +73,13 @@ class MLXBackend(BackendBase):
             mx.set_default_device(mx.cpu if device == "cpu" else mx.gpu)
         self.model_dir = Path(model_dir)
         self.spec = ModelSpec.from_config(self.model_dir)
+        if self.spec.arch != self.arch:
+            raise ValueError(f"{type(self).__name__} loads {self.arch} models, this is {self.spec.arch}: use get_backend(name, model_dir)")
         self.tokenizer = Tokenizer(self.model_dir)
         self.model, self.config = load_model(self.model_dir, lazy=False, strict=True)
         if dtype is not None:
             want = getattr(mx, _DTYPES[dtype])
-            self.model.set_dtype(want)
+            self._cast(want)
         self.lm = self.model.language_model if hasattr(self.model, "language_model") else self.model
         self.tm = self.lm.model
         mx.eval(self.model.parameters())
@@ -85,7 +88,12 @@ class MLXBackend(BackendBase):
         self.dtype = str(next(iter(self.params.values())).dtype)
         return self
 
+    def _cast(self, want) -> None:
+        self.model.set_dtype(want)
+
     def _key(self, name: str) -> str:
+        if canonical(name) == "lm_head.weight":
+            return self._pre.removesuffix("model.") + "lm_head.weight"
         return self._pre + canonical(name).removeprefix("model.language_model.")
 
     def read_weight(self, name: str) -> np.ndarray:
@@ -108,7 +116,8 @@ class MLXBackend(BackendBase):
         return np.array(a)
 
     def weight_names(self) -> list[str]:
-        return sorted("model.language_model." + k.removeprefix(self._pre) for k in self.params)
+        head = self._pre.removesuffix("model.") + "lm_head.weight"
+        return sorted("lm_head.weight" if k == head else "model.language_model." + k.removeprefix(self._pre) for k in self.params)
 
     # ---- edits -------------------------------------------------------------------------------------------
     def _apply(self, edit_set) -> dict:

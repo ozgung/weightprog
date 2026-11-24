@@ -7,7 +7,7 @@ same idea), close to T-Patcher's added neurons but in closed form and on existin
     x = mlp_input(be, resid_mid, layer)                           # what gate_proj / up_proj read: pre-FFN normed
     es = unit_patch(be.read_weight, layer, units, gate_rows, up_rows, down_cols)
 
-A rewired unit u computes gelu_tanh(gate_rows[u] . x) * (up_rows[u] . x) and writes it along down_cols[:, u]. A common
+A rewired unit u computes act(gate_rows[u] . x) * (up_rows[u] . x) (act: gelu_tanh on Gemma 4, silu on Qwen3.5) and writes it along down_cols[:, u]. A common
 design: gate_rows = a ridge read-out of the condition (pre-activation, large where the behaviour should change),
 up_rows = a read-out that is ~1 everywhere (fit to 1 on ordinary rows), down_cols = a logit direction
 (`logit_direction`) scaled to the push you want. The old function of those units is lost, so pick quiet ones.
@@ -34,8 +34,8 @@ PRE = "model.language_model."
 
 
 def mlp_input(be, resid_mid: np.ndarray, layer: int) -> np.ndarray:
-    """The MLP's input x = pre_feedforward_layernorm(resid_mid) for captured resid_mid rows [P, H]."""
-    w = be.read_weight(f"{PRE}layers.{layer}.pre_feedforward_layernorm.weight").astype(np.float64)
+    """The MLP's input x = pre-MLP norm(resid_mid) for captured resid_mid rows [P, H]."""
+    w = be.read_weight(f"{PRE}layers.{layer}.{be.spec.pre_mlp_norm}.weight").astype(np.float64)
     return rms_norm(np.asarray(resid_mid, dtype=np.float64), w, be.spec.rms_eps)
 
 

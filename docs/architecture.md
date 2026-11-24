@@ -22,7 +22,7 @@ effects) that compares arms on the same prompts and seeds.
 
 | Method | Semantics |
 |---|---|
-| `load(model_dir, dtype, device)` | `config.json`, `model*.safetensors`, `tokenizer.json`. MLX: `mlx_lm.utils.load_model(strict=True)`, cast with `set_dtype`. Torch: `Gemma4ForConditionalGeneration` (or `Gemma4ForCausalLM` for text-only checkpoints), vision/audio towers dropped after load. |
+| `load(model_dir, dtype, device)` | `config.json`, `model*.safetensors`, `tokenizer.json`. MLX: `mlx_lm.utils.load_model(strict=True)`, cast with `set_dtype`. Torch: `Gemma4ForConditionalGeneration` (or `Gemma4ForCausalLM` for text-only checkpoints), vision/audio towers dropped after load. Qwen3.5 (MLX only): `mlx_qwen_backend`, chosen from `config.json`. |
 | `tokenizer` | `tokenizers.Tokenizer` wrapper: no special tokens added, specials decoded verbatim. Shared by both backends, so token ids are identical. |
 | `spec` | `names.ModelSpec` from config: layer types, head dims, KV-sharing sources, softcap, editable modules. |
 | `edits(edit_set)` | context manager: `W' = (W.float32 + B @ A).astype(W.dtype)`; originals kept and restored bit for bit on exit (also on error). Nesting works. |
