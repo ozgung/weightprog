@@ -24,8 +24,32 @@ def test_kv_update_hits_keys_and_stays_quiet():
     np.testing.assert_allclose(dW @ K.T, R.T, atol=0.05)    # hits the keys
     quiet = np.linalg.norm(common @ dW.T, axis=1).mean() / np.linalg.norm(R, axis=1).mean()
     assert quiet < 0.05 and e.rank == 3 and e.module == module_name(0, "down_proj")
-    with pytest.raises(ValueError):
-        kv_update(0, np.zeros((129, d)), np.zeros((129, H)), C)
+    # 200 keys writing along a 2D output subspace compress losslessly to rank 2 (no 128-row failure or rank inflation)
+    K_many = rng.standard_normal((200, d))
+    dirs = rng.standard_normal((2, H))
+    R_many = rng.standard_normal((200, 2)) @ dirs
+    e_many = kv_update(0, K_many, R_many, C, lam=1.0, eps=1e-6)
+    assert e_many.rank == 2 and e_many.meta["n_keys"] == 200
+    e_trunc = kv_update(0, K_many, rng.standard_normal((200, H)), C, lam=1.0, eps=1e-6, max_rank=4)
+    assert e_trunc.rank == 4
+
+
+def test_fit_margin_gate_rectifies_negatives():
+    from weightprog.construct import fit_gate, fit_margin_gate, gelu_tanh
+    rng = np.random.default_rng(42)
+    # Positives vary wildly in magnitude along dim 0 (from 1.0 to 15.0), which forces equality ridge to tilt onto noise dims
+    X_pos = rng.standard_normal((40, 24)) * 0.2
+    X_pos[:, 0] = rng.uniform(1.0, 15.0, size=40)
+    X_neg = rng.standard_normal((120, 24)) * 0.2
+    X_neg[:, 0] = rng.uniform(-4.0, -0.8, size=120)
+    X = np.vstack([X_pos, X_neg])
+    y = np.r_[np.ones(40), np.zeros(120)]
+    g_eq = fit_gate(X, y, lam=1e-2)
+    g_mg = fit_margin_gate(X, y, lam=1e-2, pos_margin=2.0, neg_margin=2.5)
+    assert (X_pos @ g_mg > 1.5).all() and (X_neg @ g_mg < -2.0).all()
+    # Through GeGLU, margin-gated negatives sit in the ~0 dead zone with far less spillover than linear equality ridge
+    assert np.abs(gelu_tanh(X_neg @ g_mg)).max() < 0.05
+    assert np.abs(X_neg @ g_eq).max() > 0.15
 
 
 def test_second_moment_and_cv_gate(be):

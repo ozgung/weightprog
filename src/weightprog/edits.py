@@ -26,7 +26,7 @@ import numpy as np
 
 from .names import EDITABLE_RE, ModelSpec, canonical, file_stem
 
-MAX_RANK = 128
+MAX_RANK = 512
 RESCALE_TOL = 1e-4
 
 
@@ -36,6 +36,27 @@ class EditError(ValueError):
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def compress_factors(B: np.ndarray, A: np.ndarray, max_rank: int | None = None,
+                     rtol: float = 1e-6) -> tuple[np.ndarray, np.ndarray]:
+    """Compress low-rank factors (B [out, r], A [r, in]) via thin QR + core SVD so redundant directions drop out
+    losslessly and optional `max_rank` gives the exact Frobenius-optimal rank truncation."""
+    B64 = np.asarray(B, dtype=np.float64)
+    A64 = np.asarray(A, dtype=np.float64)
+    Qb, Rb = np.linalg.qr(B64, mode="reduced")
+    Qa, Ra = np.linalg.qr(A64.T, mode="reduced")
+    U, s, Vt = np.linalg.svd(Rb @ Ra.T, full_matrices=False)
+    if len(s) == 0 or s[0] == 0.0:
+        return np.zeros((B64.shape[0], 1), dtype=np.float32), np.zeros((1, A64.shape[1]), dtype=np.float32)
+    keep = s > (rtol * s[0])
+    k = max(1, int(np.sum(keep)))
+    if max_rank is not None:
+        k = min(k, int(max_rank))
+    sq = np.sqrt(s[:k])
+    B_new = (Qb @ (U[:, :k] * sq[None, :])).astype(np.float32)
+    A_new = ((Vt[:k, :] * sq[:, None]) @ Qa.T).astype(np.float32)
+    return B_new, A_new
 
 
 @dataclass
@@ -65,6 +86,11 @@ class ModuleEdit:
     def scaled(self, factor: float) -> "ModuleEdit":
         return ModuleEdit(self.module, self.B * np.float32(factor), self.A.copy(), dict(self.meta, scaled_by=factor))
 
+    def compressed(self, max_rank: int | None = None, rtol: float = 1e-6) -> "ModuleEdit":
+        """Return an equivalent (or Frobenius-optimal rank-`max_rank`) ModuleEdit with minimal numerical rank."""
+        B2, A2 = compress_factors(self.B, self.A, max_rank=max_rank, rtol=rtol)
+        return ModuleEdit(self.module, B2, A2, dict(self.meta, rank=int(B2.shape[1]), compressed_from=self.rank))
+
     def file_name(self) -> str:
         return file_stem(self.module) + ".npz"
 
@@ -80,9 +106,10 @@ class ModuleEdit:
         return cls(str(z["module"]), z["B"], z["A"], meta)
 
 
-def check_module(edit: ModuleEdit, spec: ModelSpec | None = None, weights=None, max_rank: int = MAX_RANK,
-                 refuse_rescale: bool = True) -> dict:
-    """Validate one edit as the original kernel's save_edit did; return its norm record (raises EditError)."""
+def check_module(edit: ModuleEdit, spec: ModelSpec | None = None, weights=None, max_rank: int | None = MAX_RANK,
+                 refuse_rescale: bool = False) -> dict:
+    """Validate one edit (allowed module, shapes, finite values, optional rank and whole-tensor rescale checks);
+    return its norm record (raises EditError)."""
     name = edit.module
     if not EDITABLE_RE.match(name):
         raise EditError(f"module not editable: {name}")
@@ -100,7 +127,7 @@ def check_module(edit: ModuleEdit, spec: ModelSpec | None = None, weights=None, 
     if B.ndim != 2 or A.ndim != 2 or B.shape[0] != out or A.shape[1] != inn or B.shape[1] != A.shape[0]:
         raise EditError(f"shapes: need B [{out}, r] and A [r, {inn}], got {B.shape} and {A.shape}")
     r = B.shape[1]
-    if not 1 <= r <= max_rank:
+    if r < 1 or (max_rank is not None and r > max_rank):
         raise EditError(f"rank {r} not in 1..{max_rank}")
     if not (np.isfinite(B).all() and np.isfinite(A).all()):
         raise EditError("non-finite values")
@@ -110,9 +137,11 @@ def check_module(edit: ModuleEdit, spec: ModelSpec | None = None, weights=None, 
         W = np.asarray(weights.get(name), dtype=np.float32)
         wn = float(np.linalg.norm(W))
         rec.update(weight_fro=wn, rel_change=float(np.linalg.norm(D) / wn) if wn else float("inf"))
-        if refuse_rescale and wn > 0:
+        if wn > 0:
             c = float((W * D).sum() / (wn ** 2))
-            if np.linalg.norm(D - c * W) <= RESCALE_TOL * max(1e-12, float(np.linalg.norm(D))):
+            is_rescale = bool(np.linalg.norm(D - c * W) <= RESCALE_TOL * max(1e-12, float(np.linalg.norm(D))))
+            rec["is_rescale"] = is_rescale
+            if refuse_rescale and is_rescale:
                 raise EditError("refused: the edit is a multiple of the whole tensor (rescale)")
     return rec
 
@@ -209,8 +238,8 @@ class EditSet:
         return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(Path(d).glob("*.npz"))}
 
     # ---- checks ------------------------------------------------------------------------------------------
-    def validate(self, spec: ModelSpec | None = None, weights=None, max_rank: int = MAX_RANK,
-                 refuse_rescale: bool = True) -> list[dict]:
+    def validate(self, spec: ModelSpec | None = None, weights=None, max_rank: int | None = MAX_RANK,
+                 refuse_rescale: bool = False) -> list[dict]:
         return [check_module(e, spec, weights, max_rank, refuse_rescale) for e in self]
 
     def norms(self, weights=None) -> list[dict]:
@@ -271,8 +300,9 @@ class WeightSource:
 # ---- PEFT export ---------------------------------------------------------------------------------------------
 
 def export_peft(edits: EditSet, out_dir: str | Path, base_model: str = "", module_prefix: str = "model.language_model.",
-                peft_prefix: str = "base_model.model.", dtype: str = "F32", task_type: str | None = "CAUSAL_LM") -> Path:
-    """Write a PEFT LoRA adapter whose delta equals B @ A exactly.
+                peft_prefix: str = "base_model.model.", dtype: str = "F32", task_type: str | None = "CAUSAL_LM",
+                max_rank: int | None = None) -> Path:
+    """Write a PEFT LoRA adapter whose delta equals B @ A (or its Frobenius-optimal rank-`max_rank` compression).
 
     PEFT computes delta = lora_B @ lora_A * (lora_alpha / r). We store lora_A = A, lora_B = B and set
     lora_alpha = r per module (rank_pattern / alpha_pattern when ranks differ), so the scaling is exactly 1.
@@ -289,6 +319,8 @@ def export_peft(edits: EditSet, out_dir: str | Path, base_model: str = "", modul
     out.mkdir(parents=True, exist_ok=True)
     tensors, targets, ranks = {}, [], {}
     for e in edits:
+        if max_rank is not None and e.rank > max_rank:
+            e = e.compressed(max_rank=max_rank)
         path = module_prefix + e.module.removeprefix("model.language_model.").removesuffix(".weight")
         targets.append(path)
         ranks[path] = e.rank

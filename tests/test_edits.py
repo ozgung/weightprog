@@ -80,14 +80,22 @@ def test_validation(spec, weights):
     with pytest.raises(EditError, match="shapes"):
         check_module(ModuleEdit(DOWN5, np.ones((63, 1)), np.ones((1, 96))), spec, weights)
     with pytest.raises(EditError, match="rank"):
-        check_module(ModuleEdit(DOWN5, np.ones((64, 129)), np.ones((129, 96))), spec, weights)
+        check_module(ModuleEdit(DOWN5, np.ones((64, 129)), np.ones((129, 96))), spec, weights, max_rank=128)
+    assert check_module(ModuleEdit(DOWN5, np.ones((64, 140)), np.ones((140, 96))), spec, weights)["rank"] == 140
     bad = rand_edit(spec)
     bad.B[0, 0] = np.nan
     with pytest.raises(EditError, match="non-finite"):
         check_module(bad, spec, weights)
     U, S, Vt = np.linalg.svd(W, full_matrices=False)  # rank 64 <= 128: B @ A = 0.1 W exactly
+    rescale_edit = ModuleEdit(DOWN5, 0.1 * U * S, Vt)
+    assert check_module(rescale_edit, spec, weights)["is_rescale"] is True
     with pytest.raises(EditError, match="rescale"):
-        check_module(ModuleEdit(DOWN5, 0.1 * U * S, Vt), spec, weights)
+        check_module(rescale_edit, spec, weights, refuse_rescale=True)
+    # compressed() collapses redundant rank losslessly and truncates to max_rank optimally
+    redundant = ModuleEdit(DOWN5, np.repeat(np.ones((64, 2)), 10, axis=1), np.repeat(np.ones((2, 96)), 10, axis=0))
+    comp = redundant.compressed()
+    assert comp.rank == 1
+    np.testing.assert_allclose(comp.delta(), redundant.delta(), rtol=1e-5)
 
 
 def test_editset_container(spec, weights):

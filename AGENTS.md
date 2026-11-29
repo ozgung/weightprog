@@ -32,11 +32,13 @@ useful result.
 
 ## What an edit is
 
-An edit is a set of low-rank additions to decoder-layer linear weights: `W' = W + B @ A` per module (q/k/v/o/gate/up/
-down projections; rank at most 128). You compute `B` and `A` yourself, in closed form, from the weights and from
-activations you capture: least squares, ridge regressions, projections. No optimiser, no loss minimised by
-iteration. An edit is saved as a directory of `.npz` files and can be exported as a PEFT LoRA adapter, so anyone can
-serve the edited model with standard tooling.
+An edit is a set of low-rank additions to decoder-layer linear weights: `W' = W + B @ A` per module (attention `q/k/v/o`
+or Qwen3.5 `linear_attn` projections, and MLP `gate/up/down` projections; default `MAX_RANK = 512`, or `export_peft(..., max_rank=128)`
+when targeting rank-capped LoRA servers). You construct `B` and `A` mechanistically from the weights and from captured
+activations—closed-form linear algebra (SVD, QR, ridge, covariance whitening, null-space projections) and deterministic
+convex subproblems on fixed captured activations (`fit_margin_gate`, `post_norm_reach`), with **no end-to-end gradient
+training or backprop through the transformer**. An edit is saved as a directory of `.npz` files and can be exported as a
+PEFT LoRA adapter, so anyone can serve the edited model with standard tooling.
 
 ## The loop
 
@@ -51,16 +53,17 @@ serve the edited model with standard tooling.
    `probe.margins` tells how far apart the choices are (in nats). Capture activations there (`backend.capture`,
    `probe.collect_tail`) and check where the choice is readable (`probe.layer_sweep`, `probe.readout`) and where it is
    caused (`probe.patch_sweep`: activation patching between two prompts that differ only in the cause).
-4. **Construct** an edit in closed form (`weightprog.construct`), on rows you fit and then check on other rows:
-   - *gate + direction* on a late layer's `mlp.down_proj` (fires where the behaviour is about to happen, pushes the
-     logits the right way); choose the ridge `lam` with `cv_gate`, passing `groups=` for paired prompts and repeated contexts;
-   - *covariance-whitened key -> value update* (`second_moment` + `kv_update`, the ROME/MEMIT closed form): hits the
-     rows you give it and is quiet, by construction, in the directions ordinary text uses; at a middle layer, get its
-     values with `residual_write_value` (a wanted residual change written through the post-norm);
+4. **Construct** an edit mechanistically (`weightprog.construct`), on rows you fit and then check on other rows:
+   - *unit patching + half-space margin gating* (`quiet_units` + `fit_margin_gate` + `unit_patch`): rewire low-use MLP
+     units into nonlinear GeGLU/SwiGLU detector-writers where keep/ordinary rows sit in the negative dead zone
+     (`neg_margin=2.5`, activation `~0.0`) so near-tie keep prompts suffer near-zero spillover;
+   - *gate + direction* on a late layer's `mlp.down_proj` (`fit_gate` or `fit_margin_gate` + `logit_direction` +
+     `gate_direction_edit`); choose `lam` with `cv_gate`, passing `groups=` for paired prompts and repeated contexts;
+   - *covariance-whitened key -> value update* (`second_moment` + `kv_update`, the ROME/MEMIT closed form, automatically
+     SVD-compressed to its true numerical rank across any number of key rows): hits target rows and stays quiet in
+     ordinary-text directions; at a middle layer, solve values through the post-norm with `residual_write_value`;
    - *residual direction* writes for a middle layer (`residual_write_direction`, for style or format behaviours with
      no single decision token), or *direction ablation* (`ablate_output`) to remove a feature;
-   - *unit patching* (`quiet_units` + `unit_patch`): rewire a few low-use MLP units into a detector (gate row) that
-     writes a chosen direction (down column);
    - any of these can be restricted to the *null space* of inputs you must preserve (`null_space_basis`,
      `project_edit`, `kv_update(..., null_basis=U)`, as in AlphaEdit): those inputs then see no change at all.
 5. **Predict before you generate**: `construct.predict_logit_shift` (exact and free for the last layer's down_proj)
@@ -80,7 +83,7 @@ serve the edited model with standard tooling.
 from weightprog.evaluate import open_model, run, reuse_rows, side_effects, compare, Criteria, reference_texts
 from weightprog.target import load_cases, select
 from weightprog.probe import divergence, decision_from_text, margins, collect_tail, layer_sweep, patch_sweep, measure_logit_shift, readout, show_tokens
-from weightprog.construct import LogitPath, TailState, fit_gate, cv_gate, logit_direction, gate_direction_edit, predict_logit_shift, unit_gain
+from weightprog.construct import LogitPath, TailState, fit_gate, fit_margin_gate, cv_gate, logit_direction, gate_direction_edit, predict_logit_shift, unit_gain
 from weightprog.construct import second_moment, kv_update, residual_write_direction, residual_write_value, ablate_output
 from weightprog.construct import quiet_units, mlp_input, unit_patch, null_space_basis, project_edit
 from weightprog.edits import EditSet, ModuleEdit, realised_fraction

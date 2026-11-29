@@ -107,6 +107,59 @@ def fit_gate(acts: np.ndarray, target: np.ndarray, weights: np.ndarray | None = 
     return a
 
 
+def fit_margin_gate(acts: np.ndarray, labels: np.ndarray, weights: np.ndarray | None = None, lam: float = 1.0,
+                    pos_margin: float = 1.0, neg_margin: float = 1.0, support: Sequence[int] | None = None,
+                    d_ff: int | None = None, max_iter: int = 25, tol: float = 1e-6) -> np.ndarray:
+    """Half-space (squared-hinge) gate on captured activations, solved by exact active-set Newton steps over `ridge`.
+
+    Unlike equality `fit_gate` (which penalises `acts @ g > 1` on strong positives and leaks residual error onto keep
+    rows), `fit_margin_gate` enforces one-sided half-space margins:
+      - `acts[i] @ g >= +pos_margin` on target rows (`labels[i] > 0`)
+      - `acts[i] @ g <= -neg_margin` on keep / ordinary rows (`labels[i] <= 0`)
+    Rows safely beyond their margin incur zero penalty—ideal for GeGLU / SwiGLU `unit_patch` (where `neg_margin=2.5`
+    places keep rows deep inside `gelu` / `silu`'s ~0 dead zone) when equality ridge leaks onto near-tie keep prompts.
+    Deterministic convex subproblem on fixed captured activations (no model forward/backward passes)."""
+    X_full = np.asarray(acts, dtype=np.float64)
+    d_ff = d_ff or X_full.shape[1]
+    cols = np.arange(d_ff) if support is None else np.asarray(support)
+    X = X_full[:, cols]
+    pos = np.asarray(labels) > 0
+    s = np.where(pos, 1.0, -1.0)
+    m = np.where(pos, float(pos_margin), float(neg_margin))
+    t = s * m
+    w = np.ones(len(s), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+
+    def obj_and_active(g_sub: np.ndarray) -> tuple[float, np.ndarray]:
+        proj = X @ g_sub
+        viol = np.maximum(0.0, m - s * proj)
+        val = 0.5 * lam * float(g_sub @ g_sub) + 0.5 * float(np.sum(w * viol * viol))
+        return val, (s * proj) < m
+
+    g = ridge(X, t, lam, w)
+    cur_val, active = obj_and_active(g)
+    for _ in range(max_iter):
+        g_cand = ridge(X[active], t[active], lam, w[active]) if active.any() else np.zeros_like(g)
+        step = g_cand - g
+        if np.linalg.norm(step) <= tol * max(1.0, np.linalg.norm(g)):
+            g = g_cand
+            break
+        alpha = 1.0
+        prev_active = active
+        for _ in range(20):
+            nxt = g + alpha * step
+            nxt_val, nxt_active = obj_and_active(nxt)
+            if nxt_val <= cur_val + 1e-12 * max(1.0, cur_val):
+                g, cur_val, active = nxt, nxt_val, nxt_active
+                break
+            alpha *= 0.5
+        if alpha == 1.0 and np.array_equal(active, prev_active):
+            break
+
+    out = np.zeros(d_ff, dtype=np.float64)
+    out[cols] = g
+    return out
+
+
 def gate_direction_edit(layer: int, gates: np.ndarray, directions: np.ndarray, alpha=1.0, note: str = "",
                         proj: str = "down_proj") -> ModuleEdit:
     """Edit W' = W + sum_r alpha_r d_r a_r^T of `layers.{layer}.mlp.down_proj` (default) or another projection

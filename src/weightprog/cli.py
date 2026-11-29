@@ -128,12 +128,14 @@ def cmd_render(a):
 
 
 def cmd_validate(a):
-    from .edits import EditSet
+    from .edits import MAX_RANK, EditSet
     from .io.safetensors_np import SafetensorsReader
     from .names import ModelSpec
     es = EditSet.load(a.edit)
+    max_rank = MAX_RANK if a.max_rank is None else (None if a.max_rank <= 0 else a.max_rank)
     with SafetensorsReader(a.model_dir) as r:
-        print(json.dumps(es.validate(ModelSpec.from_config(a.model_dir), r), indent=1))
+        print(json.dumps(es.validate(ModelSpec.from_config(a.model_dir), r, max_rank=max_rank,
+                                     refuse_rescale=a.refuse_rescale), indent=1))
 
 
 def cmd_controls(a):
@@ -144,7 +146,7 @@ def cmd_controls(a):
 def cmd_export_peft(a):
     from .edits import EditSet, export_peft
     print(export_peft(EditSet.load(a.edit), a.out, a.base_model or "", "model." if a.text_only else "model.language_model.",
-                      dtype="BF16" if a.bf16 else "F32"))
+                      dtype="BF16" if a.bf16 else "F32", max_rank=a.max_rank))
 
 
 def cmd_tiny(a):
@@ -188,6 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model-dir"); s.add_argument("--id"); s.set_defaults(fn=cmd_render)
 
     s = sub.add_parser("validate-edit"); s.add_argument("edit"); s.add_argument("--model-dir", required=True)
+    s.add_argument("--max-rank", type=int, help="max rank per module (0 for unlimited; default 512)")
+    s.add_argument("--refuse-rescale", action="store_true", help="reject edits proportional to the full weight matrix")
     s.set_defaults(fn=cmd_validate)
 
     s = sub.add_parser("controls"); s.add_argument("src"); s.add_argument("out"); s.add_argument("--seed", type=int, required=True)
@@ -195,6 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("export-peft"); s.add_argument("edit"); s.add_argument("out"); s.add_argument("--base-model")
     s.add_argument("--text-only", action="store_true"); s.add_argument("--bf16", action="store_true")
+    s.add_argument("--max-rank", type=int, help="compress each module to at most this rank (e.g. 128 for capped LoRA servers)")
     s.set_defaults(fn=cmd_export_peft)
 
     s = sub.add_parser("tiny"); s.add_argument("out"); s.add_argument("--seed", type=int, default=0)

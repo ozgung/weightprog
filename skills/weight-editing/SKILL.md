@@ -88,10 +88,11 @@ edit = gate_direction_edit(L, gate[None], d[None], alpha=alpha)
 ```
 
 **Covariance-whitened key -> value update** (`construct.second_moment` + `construct.kv_update`, the ROME/MEMIT
-closed form): give it the activations at the rows where the edit must act (`K`, up to 128 rows) and what down_proj
-should add there (`R`, e.g. `alpha * d` for each row), plus the second moment `C` of activations on ordinary text
-(thousands of positions, e.g. `reference_texts("fit")` and your keep prompts). It hits those rows and stays small in
-the directions ordinary text uses, with no gate to tune; `lam` trades the two. Try it when a gate leaks.
+closed form): give it the activations at the rows where the edit must act (`K`, any number of rows—automatically
+compressed via QR+SVD to its true numerical rank, or truncated via `max_rank=`) and what down_proj should add there
+(`R`, e.g. `alpha * d` for each row), plus the second moment `C` of activations on ordinary text (thousands of
+positions, e.g. `reference_texts("fit")` and your keep prompts). It hits those rows and stays small in the directions
+ordinary text uses, with no gate to tune; `lam` trades the two. Try it when a linear gate leaks.
 For a layer before the last, where the edit must move the *residual* by a vector `delta` (e.g. a difference of
 means at that layer), get the values with `construct.residual_write_value(be, L, mlp_out, delta)` from the captured
 `mlp_out` at the key rows (zero values for rows that must not move). It solves the write through the post-norm and
@@ -104,10 +105,12 @@ it. Measure the realised residual change under `backend.edits(...)` after buildi
 of an ablation. For behaviours with no single decision token (style, format, tone). For a
 kv update toward a residual change, use `residual_write_value` (above) instead.
 
-**Unit patching** (`construct.quiet_units`, `mlp_input`, `unit_patch`): pick k low-use MLP units of a late layer and
-rewrite them: gate row = a read-out of the condition (over `mlp_input` = the pre-FFN-normed residual), up row = a
-read-out that is ~1 on ordinary rows, down column = the direction to write. Each unit is a small detector-writer; the
-study's editors used this family most (40-80 units in layer 41).
+**Unit patching + half-space margin gating** (`construct.quiet_units`, `mlp_input`, `fit_margin_gate`, `unit_patch`):
+pick k low-use MLP units of a late layer and rewrite them: `gate_row = fit_margin_gate(x, labels, pos_margin=2.5,
+neg_margin=2.5)` (maps keep/ordinary rows into `<= -2.5`, where GeGLU/SwiGLU rectifies output to `~0.000`, avoiding the
+two-sided leakage of linear `down_proj` gates), `up_row` = a read-out that is ~1 on target rows, `down_col` = the
+direction to write. Each unit is a rectified detector-writer; prefer this over raw linear `gate_direction_edit` whenever
+near-tie keep prompts are sensitive to linear gate noise.
 
 **Keep inputs exactly unchanged** (`construct.null_space_basis` + `project_edit`, or `kv_update(..., null_basis=U)`;
 AlphaEdit): from the second moment of activations at the keep rows, take the directions they do not use and restrict
@@ -139,9 +142,10 @@ While iterating, `--controls 0` without `--side-effects` is a quick look (verdic
 once (`run(be, cases, {"base": None})`) and only the edit afterwards, then `compare(base_rows + edit_rows, ...)`.
 
 Target must beat base and both controls (one-sided sign test over cases, group-bootstrap CI above 0) and the good
-rate must rise (not just bad turning into `other`); keep must lose at most `keep_max_broken` cases per draw (the
-controls' own breakage, printed beside it, is the noise floor of sampled draws); side effects must stay under the
-limits (the controls' values show what "nothing specific" looks like). Open every broken keep case and every target case that got worse: is the gate firing on a
+rate must rise (not just bad turning into `other`); semantic keep cases must lose at most `keep_max_broken_frac` (default
+5 %, floor 2; or an explicit `keep_max_broken` integer) per draw, while exact greedy string flips on unlabelled keep
+cases (`changed_frac`) are reported diagnostically alongside random controls unless `keep_max_changed_frac` is
+explicitly set (bfloat16 near-ties flip greedy strings under random noise); side effects must stay under `kl_max` and `nll_max`. Open every broken keep case and every target case that got worse: is the gate firing on a
 look-alike, is the push too strong at a near-tie, did the text derail after the flipped token? Then refit (more or
 heavier negatives, a narrower `support` of units, lower alpha, another layer) and evaluate again.
 

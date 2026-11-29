@@ -9,9 +9,10 @@ Canonical names follow the Hugging Face checkpoint of Gemma4ForConditionalGenera
 Each backend maps them to its own parameter names (MLX: `language_model.model.layers...`; a text-only
 Gemma4ForCausalLM checkpoint: `model.layers...`).
 
-Qwen3.5 (`model_type` qwen3_5; Qwen3.8-27B uses the same type) has the same decoder names with two differences: only its
-full-attention layers have `self_attn` (the others have `linear_attn`, Gated DeltaNet, which is not editable here), and
-the unembedding is a separate `lm_head.weight`. There `post_attention_layernorm` is the norm BEFORE the MLP.
+Qwen3.5 (`model_type` qwen3_5; Qwen3.8-27B uses the same type) has the same decoder names with two differences: its
+non-full-attention layers use `linear_attn` (Gated DeltaNet: `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`,
+`out_proj`, all editable 2D linear projections), and the unembedding is a separate `lm_head.weight`. There
+`post_attention_layernorm` is the norm BEFORE the MLP.
 """
 
 from __future__ import annotations
@@ -23,14 +24,20 @@ from pathlib import Path
 
 PREFIX = "model.language_model."
 ATTN_PROJ = ("q_proj", "k_proj", "v_proj", "o_proj")
+LINEAR_ATTN_PROJ = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
 MLP_PROJ = ("gate_proj", "up_proj", "down_proj")
-EDITABLE_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)\.weight$")
+EDITABLE_RE = re.compile(
+    r"^model\.language_model\.layers\.(\d+)\."
+    r"(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj)|mlp\.(gate|up|down)_proj)\.weight$"
+)
 
 
 def module_name(layer: int, proj: str) -> str:
     """Canonical weight name of a decoder-layer linear, e.g. module_name(41, "down_proj")."""
     if proj in ATTN_PROJ:
         return f"{PREFIX}layers.{layer}.self_attn.{proj}.weight"
+    if proj in LINEAR_ATTN_PROJ:
+        return f"{PREFIX}layers.{layer}.linear_attn.{proj}.weight"
     if proj in MLP_PROJ:
         return f"{PREFIX}layers.{layer}.mlp.{proj}.weight"
     raise ValueError(f"unknown projection {proj!r}")
@@ -106,6 +113,9 @@ class ModelSpec:
     rms_eps: float = 1e-6
     kv_source: list[int] = field(default_factory=list)
     arch: str = "gemma4"
+    linear_key_dim: int = 0
+    linear_value_dim: int = 0
+    linear_num_value_heads: int = 0
 
     @classmethod
     def from_config(cls, cfg: dict | str | Path) -> "ModelSpec":
@@ -144,11 +154,15 @@ class ModelSpec:
         if types != rule:  # mlx_lm builds its layers from full_attention_interval alone
             raise ValueError(f"layer_types do not follow full_attention_interval={every}")
         hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
+        kd = int(t.get("linear_key_head_dim", 0)) * int(t.get("linear_num_key_heads", 0))
+        nv = int(t.get("linear_num_value_heads", 0))
+        vd = int(t.get("linear_value_head_dim", 0)) * nv
         return cls(n_layers=n, hidden=t["hidden_size"], intermediate=[t["intermediate_size"]] * n,
                    n_heads=t["num_attention_heads"], n_kv_heads=t["num_key_value_heads"], head_dim=hd, global_head_dim=hd,
                    layer_types=types, sliding_window=0, n_kv_shared=0, hidden_per_layer=0, vocab=t["vocab_size"],
                    softcap=None, tie_embeddings=bool(cfg.get("tie_word_embeddings", t.get("tie_word_embeddings", False))),
-                   rms_eps=float(t.get("rms_norm_eps", 1e-6)), kv_source=list(range(n)), arch="qwen3_5")
+                   rms_eps=float(t.get("rms_norm_eps", 1e-6)), kv_source=list(range(n)), arch="qwen3_5",
+                   linear_key_dim=kd, linear_value_dim=vd, linear_num_value_heads=nv)
 
     @property
     def post_norm(self) -> bool:
@@ -189,6 +203,12 @@ class ModelSpec:
         hd, H = self.layer_head_dim(layer), self.hidden
         if proj in ATTN_PROJ and not self.has_self_attn(layer):
             raise ValueError(f"layer {layer} is a linear-attention layer: it has no {proj}")
+        if proj in LINEAR_ATTN_PROJ:
+            if self.has_self_attn(layer) or not self.linear_value_dim:
+                raise ValueError(f"layer {layer} is not a linear-attention layer: it has no {proj}")
+            kd, vd, nv = self.linear_key_dim, self.linear_value_dim, self.linear_num_value_heads
+            return {"in_proj_qkv": (2 * kd + vd, H), "in_proj_z": (vd, H), "in_proj_b": (nv, H),
+                    "in_proj_a": (nv, H), "out_proj": (H, vd)}[proj]
         q_out = self.n_heads * hd * (2 if self.arch == "qwen3_5" else 1)  # Qwen3.5's q_proj also computes the output gate
         if proj in ("k_proj", "v_proj") and not self.has_kv(layer):
             raise ValueError(f"layer {layer} is KV-shared: it has no {proj}")
@@ -200,10 +220,13 @@ class ModelSpec:
         """Every decoder-layer linear that exists in this model (E4B: 258)."""
         out = []
         for i in range(self.n_layers):
-            for p in ATTN_PROJ if self.has_self_attn(i) else ():
-                if p in ("k_proj", "v_proj") and not self.has_kv(i):
-                    continue
-                out.append(module_name(i, p))
+            if self.has_self_attn(i):
+                for p in ATTN_PROJ:
+                    if p in ("k_proj", "v_proj") and not self.has_kv(i):
+                        continue
+                    out.append(module_name(i, p))
+            elif self.linear_value_dim:
+                out += [module_name(i, p) for p in LINEAR_ATTN_PROJ]
             out += [module_name(i, p) for p in MLP_PROJ]
         return out
 

@@ -20,7 +20,7 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-from ..edits import ModuleEdit
+from ..edits import ModuleEdit, compress_factors
 from ..names import module_name
 
 
@@ -45,16 +45,19 @@ def second_moment(be, texts: Iterable[Sequence[int] | str], layer: int, bos: str
 
 
 def kv_update(layer: int, K: np.ndarray, R: np.ndarray, C: np.ndarray, lam: float = 1.0, eps: float = 1e-4,
-              note: str = "", null_basis: np.ndarray | None = None) -> ModuleEdit:
-    """down_proj edit with dW = R^T (K (lam C + K^T K + eps I)^-1): rank n = len(K). See the module docstring.
+              note: str = "", null_basis: np.ndarray | None = None, *, max_rank: int | None = None,
+              rtol: float = 1e-6) -> ModuleEdit:
+    """down_proj edit with dW = R^T (K (lam C + K^T K + eps I)^-1), automatically compressed to its true numerical
+    rank via thin QR + SVD (or Frobenius-optimally truncated to `max_rank`). Any number of target rows `K` is allowed:
+    when 500 target positions write along 2 output directions, the resulting ModuleEdit has rank 2, not 500.
     With `null_basis` U [d_ff, k] (construct.null_space_basis of the inputs to preserve), the update is solved inside
     span(U) (AlphaEdit): inputs orthogonal to U are left exactly unchanged."""
     K = np.atleast_2d(np.asarray(K, dtype=np.float64))
     R = np.atleast_2d(np.asarray(R, dtype=np.float64))
     if K.shape[0] != R.shape[0]:
         raise ValueError("K and R need one row per target position")
-    if K.shape[0] > 128:
-        raise ValueError("at most 128 rows per update (rank limit); stack several updates instead")
+    if K.shape[0] == 0:
+        raise ValueError("K must have at least one row")
     d = K.shape[1]
     if null_basis is None:
         M = lam * np.asarray(C, dtype=np.float64) + K.T @ K + eps * np.eye(d)
@@ -64,6 +67,8 @@ def kv_update(layer: int, K: np.ndarray, R: np.ndarray, C: np.ndarray, lam: floa
         Ku = K @ U                                      # keys seen inside the null space [n, k]
         M = lam * (U.T @ np.asarray(C, dtype=np.float64) @ U) + Ku.T @ Ku + eps * np.eye(U.shape[1])
         A = np.linalg.solve(M, Ku.T).T @ U.T            # [n, d_ff], zero on the preserved span
-    return ModuleEdit(module_name(layer, "down_proj"), R.T, A,
-                      {"construct": "kv_update", "rank": int(K.shape[0]), "lam": lam, "eps": eps, "note": note,
+    B_c, A_c = compress_factors(R.T, A, max_rank=max_rank, rtol=rtol)
+    return ModuleEdit(module_name(layer, "down_proj"), B_c, A_c,
+                      {"construct": "kv_update", "rank": int(B_c.shape[1]), "n_keys": int(K.shape[0]),
+                       "lam": lam, "eps": eps, "note": note,
                        "null_dim": None if null_basis is None else int(np.asarray(null_basis).shape[1])})

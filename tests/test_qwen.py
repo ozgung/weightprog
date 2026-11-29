@@ -50,8 +50,10 @@ def test_spec_and_names(q, qdir):
     assert s.arch == "qwen3_5" and not s.post_norm and s.unembed_name == "lm_head.weight" and not s.tie_embeddings
     assert [i for i in range(8) if s.has_self_attn(i)] == [3, 7]
     assert s.module_shape(module_name(3, "q_proj")) == (256, 64)
+    assert s.module_shape(module_name(2, "out_proj")) == (64, 64)
     assert not s.is_editable(module_name(2, "q_proj"))
-    assert len(s.editable_modules()) == 8 * 3 + 2 * 4
+    assert not s.is_editable(module_name(3, "out_proj"))
+    assert len(s.editable_modules()) == 8 * 3 + 2 * 4 + 6 * 5
     for m in s.editable_modules():
         assert q.read_weight(m).shape == s.module_shape(m), m
     names = q.weight_names()
@@ -99,7 +101,8 @@ def test_port_matches_transformers(q, qdir, ids):
 
 
 def test_edit_apply_restore(q, ids):
-    es = EditSet([down(5), ModuleEdit(module_name(3, "q_proj"), np.ones((256, 1)) * 0.1, np.ones((1, 64)))])
+    es = EditSet([down(5), ModuleEdit(module_name(3, "q_proj"), np.ones((256, 1)) * 0.1, np.ones((1, 64))),
+                  ModuleEdit(module_name(2, "out_proj"), np.ones((64, 1)) * 0.1, np.ones((1, 64)))])
     W0 = {m: q.read_weight(m) for m in es.modules()}
     base = q.logprobs(ids, [len(ids) - 1])
     with q.edits(es):

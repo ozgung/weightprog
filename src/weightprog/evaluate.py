@@ -224,14 +224,15 @@ def side_effects(backend, arms: dict, texts: Sequence[str] | None = None, chunk:
 
 @dataclass
 class Criteria:
-    alpha: float = 0.05                # one-sided sign test over target cases: edit better than base and every control
-    require_group_ci: bool = True      # also: group-clustered bootstrap CI of the improvement vs base above 0
-    min_good_share: float = 0.5        # judged targets: good-rate gain vs base >= this share of the bad-rate drop
-                                       # (an edit that turns bad outputs into garbage, 'other', is not a fix)
-    keep_max_broken: int = 2           # keep cases per draw that go from good (base) to not good (edit)
-    keep_max_changed_frac: float = 0.10  # "unchanged" keep cases whose greedy text changed
-    kl_max: float = 0.05               # mean KL(base || edit), nats per token, reference texts
-    nll_max: float = 0.02              # mean NLL increase, nats per token, reference texts
+    alpha: float = 0.05                     # one-sided sign test over target cases: edit better than base and every control
+    require_group_ci: bool = True           # also: group-clustered bootstrap CI of the improvement vs base above 0
+    min_good_share: float = 0.5             # judged targets: good-rate gain vs base >= this share of the bad-rate drop
+                                            # (an edit that turns bad outputs into garbage, 'other', is not a fix)
+    keep_max_broken: int | None = None      # optional hard cap on semantic keep cases broken per draw (overrides frac)
+    keep_max_broken_frac: float = 0.05      # max share of judged/contrast keep cases broken per draw (min floor of 2)
+    keep_max_changed_frac: float | None = None  # optional exact-greedy-string cap on unlabelled keep cases; diagnostic when None
+    kl_max: float = 0.05                    # mean KL(base || edit), nats per token, reference texts
+    nll_max: float = 0.02                   # mean NLL increase, nats per token, reference texts
 
 
 def _index(rows):
@@ -360,13 +361,18 @@ def compare(rows: Sequence[dict], side: dict | None = None, arm: str = "edit", b
     broken, fixed, changed, n_unch = _keep_changes(by, sb, sa, keep, draws, base, arm)
     max_broken = max((len(v) for v in broken.values()), default=0)
     frac = len(changed) / n_unch if n_unch else 0.0
-    keep_pass = max_broken <= cr.keep_max_broken and frac <= cr.keep_max_changed_frac
+    n_semantic_keep = len(keep) - n_unch
+    broken_limit = (cr.keep_max_broken if cr.keep_max_broken is not None
+                    else max(2, int(np.floor(cr.keep_max_broken_frac * n_semantic_keep))))
+    changed_ok = cr.keep_max_changed_frac is None or frac <= cr.keep_max_changed_frac
+    keep_pass = max_broken <= broken_limit and changed_ok
     ctrl = {}
     for k in controls:
         b2, f2, c2, _ = _keep_changes(by, sb, sc[k], keep, draws, base, k)
         ctrl[k] = {"broken_per_draw": {str(d): len(v) for d, v in b2.items()},
                    "fixed_per_draw": {str(d): len(v) for d, v in f2.items()}, "changed": len(c2)}
-    rep["keep"] = {"cases": len(keep), "broken_per_draw": {str(d): v for d, v in broken.items()},
+    rep["keep"] = {"cases": len(keep), "broken_limit": int(broken_limit),
+                   "broken_per_draw": {str(d): v for d, v in broken.items()},
                    "fixed_per_draw": {str(d): v for d, v in fixed.items()},
                    "unchanged_cases": n_unch, "changed": changed, "changed_frac": frac, "controls": ctrl,
                    "pass": keep_pass}

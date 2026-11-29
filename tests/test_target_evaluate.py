@@ -164,6 +164,11 @@ def test_compare_rule():
     assert r2["keep"]["controls"]["rand1"]["broken_per_draw"] == {"0": 0, "1": 0}
     r3 = compare(_rows(spec), side, arm="edit", controls=["rand1"], criteria=Criteria(keep_max_broken=1, keep_max_changed_frac=1.0))
     assert r3["keep"]["pass"]
+    # By default (keep_max_changed_frac=None), bf16 greedy text changes on unlabelled keep cases are diagnostic, not a fail
+    r_diag = compare(_rows(spec), side, arm="edit", controls=["rand1"], criteria=Criteria(keep_max_broken=1))
+    assert r_diag["keep"]["pass"] and r_diag["keep"]["changed"] == ["k3"]
+    assert not compare(_rows(spec), side, arm="edit", controls=["rand1"],
+                       criteria=Criteria(keep_max_broken=1, keep_max_changed_frac=0.10))["keep"]["pass"]
     # a control that moves the metric as much as the edit: target fails against it
     moved = dict(spec)
     for i in range(8):

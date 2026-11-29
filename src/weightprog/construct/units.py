@@ -45,11 +45,11 @@ def unit_patch(read_weight: Callable[[str], np.ndarray], layer: int, units: Sequ
     down_proj columns become down_cols [H, k]. Returns three rank-k module edits (exact replacements)."""
     u = np.asarray(units, dtype=np.int64)
     k = len(u)
-    if not 1 <= k <= 128:
-        raise ValueError("1 to 128 units per patch")
     gname, uname, dname = (module_name(layer, p) for p in ("gate_proj", "up_proj", "down_proj"))
     Wg, Wu, Wd = (np.asarray(read_weight(n), dtype=np.float64) for n in (gname, uname, dname))
     d_ff = Wg.shape[0]
+    if not 1 <= k <= d_ff:
+        raise ValueError(f"need between 1 and {d_ff} units per patch, got {k}")
     E = np.zeros((d_ff, k))
     E[u, np.arange(k)] = 1.0
     G = np.atleast_2d(np.asarray(gate_rows, dtype=np.float64))
