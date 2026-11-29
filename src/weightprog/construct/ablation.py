@@ -27,8 +27,19 @@ def ablate_input(module: str, W: np.ndarray, U: np.ndarray, strength: float = 1.
     return ModuleEdit(module, -strength * (W @ U), U.T, {"construct": "ablate_input", "rank": U.shape[1], "strength": strength})
 
 
-def quiet_units(W_down: np.ndarray, act_rms: np.ndarray, k: int) -> np.ndarray:
-    """Indices of the k MLP units contributing least (|down_proj column| x rms activation): candidates to rewire
-    when an edit needs fresh units without disturbing the layer's existing function."""
-    score = np.linalg.norm(np.asarray(W_down, dtype=np.float64), axis=0) * np.asarray(act_rms, dtype=np.float64)
+def quiet_units(W_down: np.ndarray, act_rms: np.ndarray, k: int, *, path=None,
+                output_scale: np.ndarray | None = None) -> np.ndarray:
+    """Indices of the k MLP units contributing least: candidates to rewire when an edit needs fresh units without
+    disturbing the layer's existing function.
+
+    By default ranks by `||W_down[:, j]||_2 * act_rms[j]`. Pass `path` (`LogitPath`) or `output_scale` [H] to weight
+    each output coordinate by `w_final * w_post` (the unit's actual post-norm / logit-space footprint, which avoids
+    picking units whose large norm sits along high-gain logit dimensions)."""
+    W = np.asarray(W_down, dtype=np.float64)
+    if path is not None:
+        scale = np.asarray(path.w_final, dtype=np.float64) * np.asarray(path.w_post, dtype=np.float64)
+        W = W * scale[:, None]
+    elif output_scale is not None:
+        W = W * np.asarray(output_scale, dtype=np.float64).reshape(-1, 1)
+    score = np.linalg.norm(W, axis=0) * np.asarray(act_rms, dtype=np.float64)
     return np.argsort(score)[:k]

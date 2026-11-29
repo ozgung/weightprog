@@ -25,18 +25,29 @@ from ..names import module_name
 
 
 def second_moment(be, texts: Iterable[Sequence[int] | str], layer: int, bos: str | None = "<bos>",
-                  stride: int = 1, skip: int = 1) -> tuple[np.ndarray, int]:
-    """Sum of k k^T over positions of `texts` (token ids or strings) for layer `layer`'s MLP activations, divided by
-    the number of positions. Returns (C [d_ff, d_ff] float64, n_positions). Memory: d_ff^2 * 8 bytes (840 MB on E4B)."""
+                  stride: int = 1, skip: int = 1, *, space: str = "mlp") -> tuple[np.ndarray, int]:
+    """Sum of k k^T over positions of `texts` (token ids or strings) for layer `layer`, divided by the number of
+    positions. Returns (C [d, d] float64, n_positions).
+
+    `space="mlp"` (default): GeGLU/SwiGLU activations entering `down_proj` ([d_ff, d_ff], ~840 MB on E4B).
+    `space="mlp_input"`: pre-MLP normed residual entering `gate_proj`/`up_proj` ([H, H], ~52 MB on E4B, 16x smaller
+    and matches `unit_patch` / `unit_detector`)."""
+    if space not in ("mlp", "mlp_input"):
+        raise ValueError(f"space must be 'mlp' or 'mlp_input', got {space!r}")
+    from .units import mlp_input
+
     tok = be.tokenizer
     b = tok.token_to_id(bos) if bos else None
+    what = {"mlp"} if space == "mlp" else {"resid_mid"}
     C, n = None, 0
     for t in texts:
         ids = list(t) if not isinstance(t, str) else ([b] if b is not None else []) + tok.encode(t)
         pos = list(range(skip, len(ids), stride))
         if not pos:
             continue
-        X = be.capture(ids, pos, layers=[layer], what={"mlp"})["mlp"][0].astype(np.float64)
+        cap = be.capture(ids, pos, layers=[layer], what=what)
+        X = (cap["mlp"][0].astype(np.float64) if space == "mlp"
+             else mlp_input(be, cap["resid_mid"][0], layer))
         C = X.T @ X if C is None else C + X.T @ X
         n += len(pos)
     if C is None:

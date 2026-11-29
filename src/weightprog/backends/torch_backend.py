@@ -119,6 +119,47 @@ class TorchBackend(BackendBase):
             for name, w in originals.items():
                 self._param(name).data.copy_(w)
 
+    def _resolve_linear(self, module_name: str):
+        rel = canonical(module_name).removeprefix("model.language_model.").removesuffix(".weight")
+        parts = rel.split(".")
+        obj = self.lm
+        for p in parts[:-1]:
+            obj = obj[int(p)] if p.isdigit() else getattr(obj, p)
+        return getattr(obj, parts[-1])
+
+    def _apply_unmerged(self, edit_set) -> list:
+        torch = self.torch
+        grouped: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+        for e in edit_set:
+            p = self._param(e.module)
+            if (e.B.shape[0], e.A.shape[1]) != tuple(p.shape):
+                raise ValueError(f"edit shape {(e.B.shape[0], e.A.shape[1])} != {tuple(p.shape)} for {e.module}")
+            mod = canonical(e.module)
+            grouped.setdefault(mod, ([], []))
+            grouped[mod][0].append(e.B.astype(np.float32))
+            grouped[mod][1].append(e.A.astype(np.float32))
+
+        handles = []
+        try:
+            for mod, (Bs, As) in grouped.items():
+                lin = self._resolve_linear(mod)
+                B_t = torch.from_numpy(np.concatenate(Bs, axis=1).T.copy()).to(self.device)
+                A_t = torch.from_numpy(np.concatenate(As, axis=0).T.copy()).to(self.device)
+
+                def _hook(_m, inp, out, _A_t=A_t, _B_t=B_t):
+                    dx = (inp[0].float() @ _A_t) @ _B_t
+                    return (out.float() + dx).to(out.dtype)
+
+                handles.append(lin.register_forward_hook(_hook))
+        except Exception:
+            self._restore_unmerged(handles)
+            raise
+        return handles
+
+    def _restore_unmerged(self, handles: list) -> None:
+        for h in reversed(handles):
+            h.remove()
+
     # ---- native forward ------------------------------------------------------------------------------------
     def _forward(self, ids, cache, start: int, logits_to_keep=0):
         torch = self.torch

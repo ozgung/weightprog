@@ -145,9 +145,10 @@ Not all caution was harmful—these mechanisms genuinely prevented self-deceptio
 | **P0** | Default `refuse_rescale = False` (report `is_rescale`, opt-in `--refuse-rescale`) | **Done** (`edits.py`, `cli.py`) |
 | **P0** | Unlock Qwen3.5 `linear_attn` 2D projections (`in_proj_qkv/z/b/a`, `out_proj`) | **Done** (`names.py`) |
 | **P0** | Add deterministic convex half-space margin gate (`fit_margin_gate`) & promote `unit_patch` in docs | **Done** (`logit_steer.py`, `AGENTS.md`, `SKILL.md`) |
-| **P1** | Net-regression / control-calibrated keep guard & paired permutation/bootstrap target test | Open roadmap |
-| **P1** | Unmerged LoRA evaluation mode (`Wx + B(Ax)`) in `Backend.edits()` | Open roadmap |
-| **P1** | First-class `unit_patch` recipe, `constant_readout`, paired-unit GELU-lobe-safe builder, logit-footprint `quiet_units` | Open roadmap |
-| **P1** | Dual-form `null_space_basis` on `mlp_input` (`2560-d`) + anchor refitting; deprecate `residual_write_direction` | Open roadmap |
+| **P1** | Net-regression / control-calibrated keep guard & paired permutation target test | **Done** (`stats.py`, `evaluate.py`) |
+| **P1** | Unmerged LoRA evaluation mode (`Wx + B(Ax)`) in `Backend.edits()` | **Done** (`backends/base.py`, `mlx_backend.py`, `torch_backend.py`, `evaluate.py`, `cli.py`) |
+| **P1** | First-class `unit_detector` recipe, `constant_readout`, paired-unit GELU-lobe-safe builder, logit-footprint `quiet_units` | **Done** (`construct/units.py`, `construct/ablation.py`, `docs/recipes/unit-detector.md`) |
+| **P1** | Dual-form `null_space_projector` + `mlp_input` `second_moment` + anchor refitting; deprecate `residual_write_direction` | **Done** (`construct/units.py`, `construct/covariance.py`, `construct/logit_steer.py`) |
+| **P1** | Persistent model worker (`weightprog serve` + `RemoteBackend` + `open_model("http://...")`) | **Done** (`serve.py`, `evaluate.py`, `cli.py`) |
 | **P2** | 1D parameter edits (`dt_bias`, `A_log`, norms, `layer_scalar`, `per_layer_input_*`) & attention `q/k/v` constructors | Open roadmap |
-| **P2** | Persistent model worker (`weightprog serve`), working real-model example, streamlined autonomous `AGENTS.md` | Open roadmap |
+| **P2** | Working real-model example (`examples/`) & streamlined autonomous `AGENTS.md` | Open roadmap |

@@ -48,14 +48,18 @@ from typing import Callable, Iterable, Sequence
 import numpy as np
 
 from .backends import SERVED, Sampling, get_backend, seed_of
-from .stats import bootstrap_clustered_ci, mean, sign_test
+from .stats import bootstrap_clustered_ci, mean, paired_permutation_p, sign_test
 from .target import Case, cut_at_stop, judge
 
 STOP_TOKENS = ("<eos>", "<turn|>", "<|im_end|>", "<|endoftext|>")  # Gemma 4, then Qwen; a tokenizer without a token skips it
 
 
-def open_model(model_dir: str | Path, backend: str = "auto", dtype: str = "bfloat16", device: str | None = None):
-    """Load a Gemma 4 checkpoint directory with the best available backend (`auto`: MLX on Apple silicon)."""
+def open_model(model_dir: str | Path, backend: str = "auto", dtype: str | None = "bfloat16", device: str | None = None):
+    """Load a Gemma 4 or Qwen3.5 checkpoint directory with the best available backend (`auto`: MLX on Apple silicon),
+    or connect to a running `weightprog serve` HTTP URL (e.g. `open_model("http://127.0.0.1:8765")`)."""
+    if isinstance(model_dir, str) and model_dir.startswith(("http://", "https://")):
+        from .serve import RemoteBackend
+        return RemoteBackend(model_dir)
     if backend == "auto":
         backend = "mlx" if platform.system() == "Darwin" and platform.machine() == "arm64" else "torch"
     return get_backend(backend, model_dir, dtype=dtype, device=device)
@@ -132,19 +136,21 @@ def reuse_rows(cached: Sequence[dict], cases: Sequence[Case], arm: str, draws: i
 
 def run(backend, cases: Sequence[Case], arms: dict | None = None, draws: int = 2, sampling: Sampling = SERVED,
         seed: str = "weightprog", model_dir: str | Path | None = None,
-        progress: Callable[[str], None] | None = None, *, include_token_ids: bool = False) -> list[dict]:
+        progress: Callable[[str], None] | None = None, *, include_token_ids: bool = False,
+        unmerged: bool = False) -> list[dict]:
     """Generate (or score, for contrast cases) every case under every arm. Returns one row per (arm, case, draw).
 
     `arms` maps a name to an EditSet or None (None = the unedited model). Default: {"base": None}, which is a census
     of the base model's behaviour. Set `include_token_ids` to retain the sampled continuation IDs before string
-    truncation, so probes can recover the exact model prefix without re-tokenizing generated text."""
+    truncation, so probes can recover the exact model prefix without re-tokenizing generated text. Set `unmerged=True`
+    to evaluate adapters as `Wx + B(Ax)` in float32 (matching vLLM PEFT serving without bf16 merge rounding)."""
     arms = arms if arms is not None else {"base": None}
     tok = backend.tokenizer
     stops = stop_ids(tok)
     texts = {c.id: c.text(model_dir) for c in cases}
     rows = []
     for arm, edit in arms.items():
-        with backend.edits(edit):
+        with (backend.edits(edit, unmerged=True) if unmerged else backend.edits(edit)):
             for k, c in enumerate(cases):
                 ids = tok.encode(texts[c.id])
                 base = {"arm": arm, "id": c.id, "role": c.role, "split": c.split, "group": c.group, "mode": c.mode,
@@ -183,7 +189,7 @@ def reference_texts(kind: str = "fit") -> list[str]:
 
 
 def side_effects(backend, arms: dict, texts: Sequence[str] | None = None, chunk: int = 64,
-                 bos: str = "<bos>") -> dict:
+                 bos: str = "<bos>", *, unmerged: bool = False) -> dict:
     """Per arm, against the unedited model, over every position of every reference text (default: the built-in
     `reference_texts("eval")`): mean and 95th-percentile KL(base || arm) in nats, top-1 agreement, and the mean change
     of the per-token NLL of the actual text. Each text is prefixed with `bos`."""
@@ -206,7 +212,7 @@ def side_effects(backend, arms: dict, texts: Sequence[str] | None = None, chunk:
             for a, e in arms.items():
                 if e is None:
                     continue
-                with backend.edits(e):
+                with (backend.edits(e, unmerged=True) if unmerged else backend.edits(e)):
                     lp1 = backend.logprobs(ids, pos).astype(np.float64)
                 acc[a]["kl"] += list((p0 * (lp0 - lp1)).sum(-1))
                 acc[a]["agree"] += list(top0 == lp1.argmax(-1))
@@ -224,12 +230,15 @@ def side_effects(backend, arms: dict, texts: Sequence[str] | None = None, chunk:
 
 @dataclass
 class Criteria:
-    alpha: float = 0.05                     # one-sided sign test over target cases: edit better than base and every control
+    alpha: float = 0.05                     # one-sided target test p-value bar (edit better than base and every control)
+    target_test: str = "sign"               # "sign" (exact sign test) or "permutation" (paired sign-flip test over magnitudes)
     require_group_ci: bool = True           # also: group-clustered bootstrap CI of the improvement vs base above 0
     min_good_share: float = 0.5             # judged targets: good-rate gain vs base >= this share of the bad-rate drop
                                             # (an edit that turns bad outputs into garbage, 'other', is not a fix)
     keep_max_broken: int | None = None      # optional hard cap on semantic keep cases broken per draw (overrides frac)
     keep_max_broken_frac: float = 0.05      # max share of judged/contrast keep cases broken per draw (min floor of 2)
+    keep_use_net: bool = False              # if True, gate on net regressions max(0, broken - fixed) per draw
+    keep_control_calibrated: bool = False   # if True, allow up to max(broken_limit, max control breakage on that draw)
     keep_max_changed_frac: float | None = None  # optional exact-greedy-string cap on unlabelled keep cases; diagnostic when None
     kl_max: float = 0.05                    # mean KL(base || edit), nats per token, reference texts
     nll_max: float = 0.02                   # mean NLL increase, nats per token, reference texts
@@ -274,9 +283,10 @@ def improvement(arm_s: dict, ref_s: dict) -> float:
 def _target_test(sa, sr, ids, n_boot=10000):
     u = {c: improvement(sa[c], sr[c]) for c in ids}
     p, n_better, n_worse = sign_test(u.values())
+    p_perm = paired_permutation_p(u.values(), n=n_boot)
     ci = bootstrap_clustered_ci(u, {c: sa[c]["group"] for c in ids}, n=n_boot) if len(ids) > 1 else [None, None]
-    out = {"p_one_sided": p, "cases_better": n_better, "cases_worse": n_worse, "cases": len(ids),
-           "mean_improvement": mean(list(u.values())), "ci95_group_bootstrap": ci,
+    out = {"p_one_sided": p, "p_perm_one_sided": p_perm, "cases_better": n_better, "cases_worse": n_worse,
+           "cases": len(ids), "mean_improvement": mean(list(u.values())), "ci95_group_bootstrap": ci,
            "groups": len({sa[c]["group"] for c in ids})}
     if sa[ids[0]]["mode"] == "judged":
         out["mean_good_change"] = mean([sa[c]["good"] - sr[c]["good"] for c in ids])
@@ -344,7 +354,10 @@ def compare(rows: Sequence[dict], side: dict | None = None, arm: str = "edit", b
             tests[k] = _target_test(sa, sc[k], ids, n_boot)
         for k in controls:  # does the control itself move the metric? (it should not)
             tests[f"{k}_vs_{base}"] = _target_test(sc[k], sb, ids, n_boot)
-        ok = all(tests[r]["p_one_sided"] < cr.alpha and tests[r]["mean_improvement"] > 0 for r in (base, *controls))
+        if cr.target_test not in ("sign", "permutation"):
+            raise ValueError(f"target_test must be 'sign' or 'permutation', got {cr.target_test!r}")
+        p_key = "p_one_sided" if cr.target_test == "sign" else "p_perm_one_sided"
+        ok = all(tests[r][p_key] < cr.alpha and tests[r]["mean_improvement"] > 0 for r in (base, *controls))
         ci = tests[base]["ci95_group_bootstrap"]
         if cr.require_group_ci:
             ok = ok and ci[0] is not None and ci[0] > 0
@@ -359,21 +372,33 @@ def compare(rows: Sequence[dict], side: dict | None = None, arm: str = "edit", b
     keep = [c for c, v in sb.items() if v["role"] == "keep"]
     draws = sorted({d for (a, c), ds in by.items() if a == base for d in ds})
     broken, fixed, changed, n_unch = _keep_changes(by, sb, sa, keep, draws, base, arm)
-    max_broken = max((len(v) for v in broken.values()), default=0)
-    frac = len(changed) / n_unch if n_unch else 0.0
-    n_semantic_keep = len(keep) - n_unch
-    broken_limit = (cr.keep_max_broken if cr.keep_max_broken is not None
-                    else max(2, int(np.floor(cr.keep_max_broken_frac * n_semantic_keep))))
-    changed_ok = cr.keep_max_changed_frac is None or frac <= cr.keep_max_changed_frac
-    keep_pass = max_broken <= broken_limit and changed_ok
     ctrl = {}
     for k in controls:
         b2, f2, c2, _ = _keep_changes(by, sb, sc[k], keep, draws, base, k)
         ctrl[k] = {"broken_per_draw": {str(d): len(v) for d, v in b2.items()},
-                   "fixed_per_draw": {str(d): len(v) for d, v in f2.items()}, "changed": len(c2)}
+                   "fixed_per_draw": {str(d): len(v) for d, v in f2.items()},
+                   "net_broken_per_draw": {str(d): max(0, len(b2[d]) - len(f2[d])) for d in draws},
+                   "changed": len(c2)}
+    frac = len(changed) / n_unch if n_unch else 0.0
+    n_semantic_keep = len(keep) - n_unch
+    broken_limit = (cr.keep_max_broken if cr.keep_max_broken is not None
+                    else max(2, int(np.floor(cr.keep_max_broken_frac * n_semantic_keep))))
+    net_broken = {str(d): max(0, len(broken[d]) - len(fixed[d])) for d in draws}
+    keep_draws_ok = True
+    for d in draws:
+        metric_val = max(0, len(broken[d]) - len(fixed[d])) if cr.keep_use_net else len(broken[d])
+        draw_limit = broken_limit
+        if cr.keep_control_calibrated and ctrl:
+            c_key = "net_broken_per_draw" if cr.keep_use_net else "broken_per_draw"
+            draw_limit = max(draw_limit, max(v[c_key][str(d)] for v in ctrl.values()))
+        if metric_val > draw_limit:
+            keep_draws_ok = False
+    changed_ok = cr.keep_max_changed_frac is None or frac <= cr.keep_max_changed_frac
+    keep_pass = keep_draws_ok and changed_ok
     rep["keep"] = {"cases": len(keep), "broken_limit": int(broken_limit),
                    "broken_per_draw": {str(d): v for d, v in broken.items()},
                    "fixed_per_draw": {str(d): v for d, v in fixed.items()},
+                   "net_broken_per_draw": net_broken,
                    "unchanged_cases": n_unch, "changed": changed, "changed_frac": frac, "controls": ctrl,
                    "pass": keep_pass}
 

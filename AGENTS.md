@@ -85,12 +85,12 @@ from weightprog.target import load_cases, select
 from weightprog.probe import divergence, decision_from_text, margins, collect_tail, layer_sweep, patch_sweep, measure_logit_shift, readout, show_tokens
 from weightprog.construct import LogitPath, TailState, fit_gate, fit_margin_gate, cv_gate, logit_direction, gate_direction_edit, predict_logit_shift, unit_gain
 from weightprog.construct import second_moment, kv_update, residual_write_direction, residual_write_value, ablate_output
-from weightprog.construct import quiet_units, mlp_input, unit_patch, null_space_basis, project_edit
+from weightprog.construct import quiet_units, mlp_input, constant_readout, unit_patch, unit_detector, null_space_basis, null_space_projector, project_edit
 from weightprog.edits import EditSet, ModuleEdit, realised_fraction
 from weightprog.controls import matched_control
 
-be = open_model(MODEL_DIR)                  # MLX on Apple silicon, PyTorch elsewhere; be.tokenizer, be.spec
-with be.edits(EditSet([edit])):             # temporarily applied; restored bit for bit on exit
+be = open_model(MODEL_DIR)                  # MLX on Apple silicon, PyTorch elsewhere; or "http://127.0.0.1:8765" (`weightprog serve`)
+with be.edits(EditSet([edit]), unmerged=True):  # unmerged=True: Wx + B(Ax) in fp32 (no bf16 merge noise); restored bit for bit
     lp = be.logprobs(ids, positions)        # [P, V] log-softmax; row j predicts token positions[j] + 1
 cap = be.capture(ids, positions, layers=[40, 41], what={"resid", "mlp", "logits"})
 outs = be.generate(ids, max_new=64, draws=2, seeds=[0, 1])   # draw 0 greedy, draw 1 sampled (T 0.6)

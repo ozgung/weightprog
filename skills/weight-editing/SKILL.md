@@ -11,10 +11,14 @@ measurement; the construction itself is a few lines of linear algebra.
 
 ## 0. Before anything
 
-- Load the model once in a long-lived Python process (`be = open_model(model_dir)`) and keep a notebook file:
-  what you ran, why, what came out. Save intermediate arrays (`np.save`) so a crash does not cost a re-run.
-- Decide what success means now and write it into a `Criteria` (alpha, keep_max_broken, kl_max, nll_max). Do not
-  change it after looking at holdout results.
+- **Keep one loaded model** via `weightprog serve --model-dir M --port 8765` (then pass `--server http://127.0.0.1:8765`,
+  `export WEIGHTPROG_SERVER=http://127.0.0.1:8765`, or `be = open_model("http://127.0.0.1:8765")` in Python — connects
+  in milliseconds without reloading the checkpoint) or hold `be = open_model(model_dir)` in one long-lived Python
+  process. Keep a notebook file and save intermediate arrays (`np.save`) so a crash does not cost a re-run.
+- Decide what success means now and write it into a `Criteria` (`alpha`, `target_test` `"sign"` or `"permutation"`,
+  `keep_max_broken_frac`, `keep_use_net`, `keep_control_calibrated`, `kl_max`, `nll_max`). Use `unmerged=True` /
+  `--unmerged` when evaluating edits against vLLM-style unmerged F32 PEFT serving without bf16 merge rounding noise.
+  Do not change `Criteria` after looking at holdout results.
 
 ## 1. Cases
 
@@ -105,16 +109,16 @@ it. Measure the realised residual change under `backend.edits(...)` after buildi
 of an ablation. For behaviours with no single decision token (style, format, tone). For a
 kv update toward a residual change, use `residual_write_value` (above) instead.
 
-**Unit patching + half-space margin gating** (`construct.quiet_units`, `mlp_input`, `fit_margin_gate`, `unit_patch`):
-pick k low-use MLP units of a late layer and rewrite them: `gate_row = fit_margin_gate(x, labels, pos_margin=2.5,
-neg_margin=2.5)` (maps keep/ordinary rows into `<= -2.5`, where GeGLU/SwiGLU rectifies output to `~0.000`, avoiding the
-two-sided leakage of linear `down_proj` gates), `up_row` = a read-out that is ~1 on target rows, `down_col` = the
-direction to write. Each unit is a rectified detector-writer; prefer this over raw linear `gate_direction_edit` whenever
-near-tie keep prompts are sensitive to linear gate noise.
+**Rectified detector-writer (`unit_detector` + `fit_margin_gate` + `constant_readout`, recipe `docs/recipes/unit-detector.md`):**
+prefer this over linear `gate_direction_edit` whenever near-tie keep prompts are sensitive to leakage. Rank candidate
+units by post-norm/logit footprint (`quiet_units(W_down, act_rms, k, path=path)`), fit `c0 = constant_readout(x_keep)`
+for `up_proj` and synthetic bias, fit `g = fit_margin_gate(x, labels, pos_margin=1.5, neg_margin=2.5)`, and build a
+paired GELU/SiLU-lobe-safe detector with `unit_detector(be.read_weight, L, units, g, d, c0, bias_direction=c0, paired=True)`.
 
-**Keep inputs exactly unchanged** (`construct.null_space_basis` + `project_edit`, or `kv_update(..., null_basis=U)`;
-AlphaEdit): from the second moment of activations at the keep rows, take the directions they do not use and restrict
-the edit to them. The keep rows then see an exactly zero change at that module; the price is less room for the edit.
+**Keep inputs unchanged (`null_space_projector` + `project_edit`, or `kv_update(..., null_basis=U)`; AlphaEdit):**
+for fast projection even at `d_ff = 10,240`, compute the dual-form span basis `V_span = null_space_projector(X_keep)`
+and call `project_edit(edit, V_span, complement=True, refit_keys=K_tgt)` (projects out `X_keep` and refits target
+anchors so target recall is preserved). For `mlp_input` covariance (`H x H`), use `second_moment(..., space="mlp_input")`.
 
 **Direction ablation** (`construct.ablate_output` / `ablate_input`): remove a feature direction from a module's
 output or make it blind to an input direction (recipe `remove-a-behaviour.md`). **A constant push** everywhere: a gate

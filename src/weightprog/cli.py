@@ -1,16 +1,19 @@
 """`weightprog` command line.
 
+    weightprog serve --model-dir M [--host 127.0.0.1] [--port 8765]
+                                   keep one loaded model resident for fast repeated CLI and Python calls
     weightprog census --model-dir M --cases C.jsonl [--split tune] [--draws 2] [--out rows.jsonl]
                                    how the unedited model behaves on your cases (per-case labels and rates)
     weightprog eval --model-dir M --cases C.jsonl --edit EDIT [--controls 2] [--split holdout] [--side-effects]
                     [--criteria crit.json] [--report report.json] [--rows rows.jsonl] [--base-rows base.jsonl]
+                    [--unmerged] [--server URL]
                                    base vs edit vs matched random controls: target, keep, side effects, verdict
                                    (--controls 0 and no --side-effects: a quick look; the verdict is then INCOMPLETE)
-    weightprog side-effects --model-dir M --edit EDIT [--texts texts.json] [--controls 2]
+    weightprog side-effects --model-dir M --edit EDIT [--texts texts.json] [--controls 2] [--unmerged] [--server URL]
     weightprog render --model-dir M --cases C.jsonl [--id ID]   print the exact prompt text of cases
-    weightprog validate-edit EDIT --model-dir M       check an edit directory (shapes, rank, finite, no rescale)
+    weightprog validate-edit EDIT --model-dir M       check an edit directory (shapes, rank, finite)
     weightprog controls SRC OUT --seed S              write a matched random control of an edit
-    weightprog export-peft EDIT OUT [--base-model ID] [--text-only] [--bf16]
+    weightprog export-peft EDIT OUT [--base-model ID] [--text-only] [--bf16] [--max-rank R]
     weightprog tiny OUT                               write a tiny random Gemma 4 checkpoint (tests, dry runs)
 """
 
@@ -19,12 +22,21 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import sys
 from pathlib import Path
 
 
 def _model(a):
     from .evaluate import open_model
+    server = getattr(a, "server", None) or os.environ.get("WEIGHTPROG_SERVER")
+    if server:
+        be = open_model(server)
+        if not getattr(a, "model_dir", None):
+            a.model_dir = str(be.model_dir)
+        return be
+    if not getattr(a, "model_dir", None):
+        raise SystemExit("--model-dir is required unless --server or WEIGHTPROG_SERVER is set")
     return open_model(a.model_dir, backend=a.backend, dtype=a.dtype, device=a.device)
 
 
@@ -94,13 +106,14 @@ def cmd_eval(a):
             write_rows(others + base_rows, p)
         print(f"base rows: {len(cases) - len(todo)} cases reused, {len(todo)} generated -> {p}", file=sys.stderr)
         arms.pop("base")
-    rows = base_rows + run(be, cases, arms, draws=a.draws, model_dir=a.model_dir, progress=_progress(a))
+    rows = base_rows + run(be, cases, arms, draws=a.draws, model_dir=a.model_dir, progress=_progress(a),
+                           unmerged=a.unmerged)
     if a.rows:
         write_rows(rows, a.rows)
     side = None
     if a.side_effects:
         texts = json.loads(Path(a.texts).read_text())["texts"] if a.texts else None
-        side = side_effects(be, arms, texts)
+        side = side_effects(be, arms, texts, unmerged=a.unmerged)
     crit = Criteria(**json.loads(Path(a.criteria).read_text())) if a.criteria else Criteria()
     rep = compare(rows, side, arm="edit", controls=[k for k in arms if k.startswith("rand")], criteria=crit)
     rep["edit_dir"] = str(a.edit)
@@ -115,8 +128,15 @@ def cmd_side_effects(a):
     from .evaluate import side_effects
     be = _model(a)
     texts = json.loads(Path(a.texts).read_text())["texts"] if a.texts else None
-    out = side_effects(be, _arms(a.edit, a.controls, a.control_seed), texts)
+    out = side_effects(be, _arms(a.edit, a.controls, a.control_seed), texts, unmerged=a.unmerged)
     print(json.dumps(out, indent=1))
+
+
+def cmd_serve(a):
+    from .evaluate import open_model
+    from .serve import serve_forever
+    be = open_model(a.model_dir, backend=a.backend, dtype=a.dtype, device=a.device)
+    serve_forever(be, host=a.host, port=a.port)
 
 
 def cmd_render(a):
@@ -155,7 +175,8 @@ def cmd_tiny(a):
 
 
 def _model_args(s, cases=True):
-    s.add_argument("--model-dir", required=True)
+    s.add_argument("--model-dir", help="model checkpoint directory (optional when --server or WEIGHTPROG_SERVER is set)")
+    s.add_argument("--server", help="URL of a running `weightprog serve` worker (defaults to WEIGHTPROG_SERVER env)")
     s.add_argument("--backend", default="auto", choices=["auto", "mlx", "torch"])
     s.add_argument("--dtype", default="bfloat16")
     s.add_argument("--device")
@@ -171,12 +192,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="weightprog", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    s = sub.add_parser("serve", help="keep one loaded model resident for fast CLI and Python calls")
+    s.add_argument("--model-dir", required=True)
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--backend", default="auto", choices=["auto", "mlx", "torch"])
+    s.add_argument("--dtype", default="bfloat16")
+    s.add_argument("--device")
+    s.set_defaults(fn=cmd_serve)
+
     s = sub.add_parser("census", help="run the unedited model on your cases"); _model_args(s)
     s.add_argument("--out"); s.set_defaults(fn=cmd_census)
 
     s = sub.add_parser("eval", help="judge an edit against base and matched random controls"); _model_args(s)
     s.add_argument("--edit", required=True); s.add_argument("--controls", type=int, default=2)
     s.add_argument("--control-seed", type=int, default=20261110); s.add_argument("--side-effects", action="store_true")
+    s.add_argument("--unmerged", action="store_true", help="evaluate edits unmerged as Wx + B(Ax) in float32 (no bf16 merge noise)")
     s.add_argument("--texts"); s.add_argument("--criteria"); s.add_argument("--report"); s.add_argument("--rows")
     s.add_argument("--base-rows", help="cache of the unedited model's rows: reused when the case is unchanged, else regenerated and saved")
     s.set_defaults(fn=cmd_eval)
@@ -184,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("side-effects", help="KL / NLL of an edit on reference text"); _model_args(s, cases=False)
     s.add_argument("--edit", required=True); s.add_argument("--controls", type=int, default=0)
     s.add_argument("--control-seed", type=int, default=20261110); s.add_argument("--texts")
+    s.add_argument("--unmerged", action="store_true", help="evaluate edits unmerged as Wx + B(Ax) in float32")
     s.set_defaults(fn=cmd_side_effects)
 
     s = sub.add_parser("render", help="print the exact prompt text of cases"); s.add_argument("--cases", required=True)

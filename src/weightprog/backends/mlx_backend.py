@@ -152,6 +152,64 @@ class MLXBackend(BackendBase):
             self.params.update(originals)
             self.mx.eval(self.model.parameters())
 
+    def _resolve_linear(self, module_name: str):
+        rel = canonical(module_name).removeprefix("model.language_model.").removesuffix(".weight")
+        parts = rel.split(".")
+        obj = self.tm
+        for p in parts[:-1]:
+            obj = obj[int(p)] if p.isdigit() else getattr(obj, p)
+        attr = parts[-1]
+        return obj, attr, getattr(obj, attr)
+
+    def _apply_unmerged(self, edit_set) -> list:
+        mx = self.mx
+        grouped: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+        for e in edit_set:
+            k = self._key(e.module)
+            if k not in self.params:
+                raise KeyError(f"edit module {e.module} not in the model")
+            W = self.params[k]
+            if (e.B.shape[0], e.A.shape[1]) != tuple(W.shape):
+                raise ValueError(f"edit shape {(e.B.shape[0], e.A.shape[1])} != {tuple(W.shape)} for {e.module}")
+            mod = canonical(e.module)
+            grouped.setdefault(mod, ([], []))
+            grouped[mod][0].append(e.B.astype(np.float32))
+            grouped[mod][1].append(e.A.astype(np.float32))
+
+        class _UnmergedLinear:
+            def __init__(self, base, B_t, A_t):
+                self._base = base
+                self._B_t = B_t
+                self._A_t = A_t
+
+            def __call__(self, x):
+                y = self._base(x)
+                dx = (x.astype(mx.float32) @ self._A_t) @ self._B_t
+                return (y.astype(mx.float32) + dx).astype(y.dtype)
+
+            def __getattr__(self, name):
+                return getattr(self._base, name)
+
+        restores = []
+        try:
+            for mod, (Bs, As) in grouped.items():
+                parent, attr, orig = self._resolve_linear(mod)
+                B_cat = np.concatenate(Bs, axis=1)
+                A_cat = np.concatenate(As, axis=0)
+                B_t = mx.array(B_cat.T)
+                A_t = mx.array(A_cat.T)
+                mx.eval(B_t, A_t)
+                setattr(parent, attr, _UnmergedLinear(orig, B_t, A_t))
+                restores.append((parent, attr, orig))
+        except Exception:
+            self._restore_unmerged(restores)
+            raise
+        return restores
+
+    def _restore_unmerged(self, restores: list) -> None:
+        for parent, attr, orig in reversed(restores):
+            setattr(parent, attr, orig)
+
     # ---- native forward ------------------------------------------------------------------------------------
     def _prefill(self, ids: Sequence[int]):
         mx = self.mx

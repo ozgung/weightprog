@@ -173,16 +173,17 @@ def gate_direction_edit(layer: int, gates: np.ndarray, directions: np.ndarray, a
 
 
 def residual_write_direction(be, layer: int, r: np.ndarray, block: str = "mlp") -> np.ndarray:
-    """Module-output direction u [H] such that the block's contribution to the residual moves along the residual
-    direction r [H] (Gemma 4 post-norms: residual += rms_norm(out) * w_post, so u = r / w_post, normalised).
-    block="mlp" for down_proj (post_feedforward_layernorm), "attn" for o_proj (post_attention_layernorm). Use it to
-    write a steering direction (e.g. a difference of means of `resid` captures) into any layer.
-    Caution: dividing by w_post inflates the dimensions where it is tiny (down to about 0.001 on E4B), and the norm then
-    rescales the whole output, so a large write lands mostly elsewhere. For kv_update values that must move the
-    residual by a given amount, use `residual_write_value`, which solves under the norm constraint."""
+    """Deprecated on post-norm models (use `residual_write_value` instead).
+
+    Module-output direction u [H] obtained by dividing residual direction r [H] by w_post. On post-norm architectures
+    like Gemma 4, dividing by tiny w_post entries (~0.001) blows up those coordinates and RMSNorm then shrinks the rest
+    (giving ~0.11 cosine on E4B layer 35 vs 0.96-0.99 for `residual_write_value`)."""
     if not be.spec.post_norm:  # no post-norm: the output direction is the residual direction
         u = np.asarray(r, dtype=np.float64)
         return u / np.linalg.norm(u)
+    import warnings
+    warnings.warn("residual_write_direction divides by w_post and yields poor alignment on post-norm models; "
+                  "use residual_write_value instead.", DeprecationWarning, stacklevel=2)
     norm = "post_feedforward_layernorm" if block == "mlp" else "post_attention_layernorm"
     w = be.read_weight(f"{PRE}layers.{layer}.{norm}.weight").astype(np.float64)
     u = np.asarray(r, dtype=np.float64) / np.where(np.abs(w) < 1e-6, 1e-6, w)

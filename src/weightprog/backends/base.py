@@ -144,7 +144,7 @@ class Backend(Protocol):
 
     def load(self, model_dir: str | Path, dtype: str = "bfloat16", device: str | None = None) -> "Backend": ...
 
-    def edits(self, edit_set) -> contextlib.AbstractContextManager: ...
+    def edits(self, edit_set, *, unmerged: bool = False) -> contextlib.AbstractContextManager: ...
 
     def generate(self, ids: Sequence[int], max_new: int, draws: int = 1, seeds: Sequence[int] | None = None,
                  stop_ids: Iterable[int] = (), sampling: Sampling = SERVED) -> list[SegmentResult]: ...
@@ -177,14 +177,29 @@ class BackendBase:
         return [r[0] for r in res]
 
     @contextlib.contextmanager
-    def edits(self, edit_set):
-        """Apply W' = W + B @ A (float32 add, cast to W's dtype) for the block; restore the exact originals."""
-        originals = self._apply(edit_set) if edit_set else {}
-        try:
-            yield originals
-        finally:
-            if originals:
-                self._restore(originals)
+    def edits(self, edit_set, *, unmerged: bool = False):
+        """Apply `edit_set` for the block and restore the model bit for bit on exit.
+
+        unmerged=False (default): merges `W' = (W + B @ A).astype(W.dtype)` in place.
+        unmerged=True: evaluates `W x + B (A x)` in float32 without merging into `W`, matching vLLM's unmerged F32
+        PEFT serving, avoiding bf16 merge rounding noise, and preserving weak/distributed edits."""
+        if not edit_set:
+            yield {}
+            return
+        if unmerged:
+            state = self._apply_unmerged(edit_set)
+            try:
+                yield state
+            finally:
+                if state:
+                    self._restore_unmerged(state)
+        else:
+            originals = self._apply(edit_set)
+            try:
+                yield originals
+            finally:
+                if originals:
+                    self._restore(originals)
 
     def _seeds(self, draws: int, seeds):
         if seeds is None:
