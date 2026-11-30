@@ -80,7 +80,11 @@ def test_self_edit_session_enforces_isolation_b1_rollback_and_b2_repair(tq):
     clean_lp = tq.logprobs(ids, [len(ids) - 1])
 
     def practice_score(rb):
-        return -float(np.linalg.norm(rb.logprobs(ids, [len(ids) - 1]) - clean_lp))
+        # Multiple forward calls inside one practice evaluation should charge exactly 1 pass per `test` (0 for baseline)
+        s = 0.0
+        for _ in range(3):
+            s -= float(np.linalg.norm(rb.logprobs(ids, [len(ids) - 1]) - clean_lp))
+        return s / 3.0
 
     # 1. B1 refuses submit without test, reverts bad edit, accepts verified H1 repair
     script_b1 = [
@@ -102,6 +106,7 @@ def test_self_edit_session_enforces_isolation_b1_rollback_and_b2_repair(tq):
 
     out = run_self_edit_session(tq, dmg_h1, "B1", practice_score, turn_fn, max_passes=10, max_turns=10)
     assert out.submitted and not out.withdrawn
+    assert out.passes_used == 2
     assert "REVERTED" in out.transcript[2]["output"]
     assert "SUBMIT REFUSED" in out.transcript[4]["output"]
     assert mod_bad in out.staged_replace

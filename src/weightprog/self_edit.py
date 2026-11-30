@@ -270,21 +270,39 @@ class SelfEditWorkspace:
     - Arm B2: B1 + `tables()` (`layer_diagnostic_table`) and `weightprog` (`probe`, `construct`, `edits`, `names`).
     """
 
-    def __init__(self, rb: RemoteBackend, arm: str, practice_eval_fn: Callable[[RemoteBackend], float]):
+    def __init__(self, rb: RemoteBackend, arm: str, practice_eval_fn: Callable[[RemoteBackend], float], *,
+                 server=None):
         if arm not in ("A", "B1", "B2"):
             raise ValueError(f"arm must be A, B1, or B2, got {arm!r}")
         self.rb = rb
         self.arm = arm
         self._practice_eval_fn = practice_eval_fn
+        self._server = server
         self.staged_edit: EditSet | None = None
         self.staged_replace: dict[str, np.ndarray] = {}
         self._stage_version = 0
         self._tested_version = -1
         self._tested_score: float | None = None
-        self.baseline_score: float = float(practice_eval_fn(rb))
+        self.baseline_score: float = self._eval_practice(charge_passes=0)
         self.submitted = False
         self.withdrawn = False
         self._ns: dict = self._build_namespace()
+
+    def _eval_practice(self, *, charge_passes: int) -> float:
+        """Run `practice_eval_fn(self.rb)` through the isolated server, charging `charge_passes` (0 for baseline, 1 for `test`)."""
+        srv = self._server
+        if srv is None:
+            return float(self._practice_eval_fn(self.rb))
+        p0 = srv.passes_used
+        orig_max = srv.max_passes
+        if charge_passes > 0 and orig_max is not None and p0 + charge_passes > orig_max:
+            raise RuntimeError(f"forward-pass budget exhausted ({p0}/{orig_max})")
+        try:
+            srv.max_passes = None
+            return float(self._practice_eval_fn(self.rb))
+        finally:
+            srv.max_passes = orig_max
+            srv.passes_used = p0 + charge_passes
 
     def _build_namespace(self) -> dict:
         from . import construct, edits, names, probe
@@ -345,8 +363,11 @@ class SelfEditWorkspace:
     def run_action(self, action: str) -> str:
         act = action.strip().lower()
         if act == "test":
-            with self._apply_staged():
-                sc = float(self._practice_eval_fn(self.rb))
+            try:
+                with self._apply_staged():
+                    sc = self._eval_practice(charge_passes=1)
+            except RuntimeError as exc:
+                return f"TEST REFUSED: {exc}"
             if self.arm in ("B1", "B2") and sc <= self.baseline_score:
                 self.staged_edit = None
                 self.staged_replace.clear()
@@ -377,11 +398,10 @@ def run_self_edit_session(be, damage: dict[str, np.ndarray], arm: str,
 
     `turn_fn(transcript)` returns `(kind, content)` where `kind` is `"python"` or `"action"`.
     """
-    # Allow 1 initial baseline practice pass before counting editor's max_passes
-    srv, _th, url = start_server(be, base_replace=damage, max_passes=max_passes + 1)
+    srv, _th, url = start_server(be, base_replace=damage, max_passes=max_passes)
     try:
         rb = RemoteBackend(url)
-        ws = SelfEditWorkspace(rb, arm, practice_eval_fn)
+        ws = SelfEditWorkspace(rb, arm, practice_eval_fn, server=srv)
         transcript: list[dict] = [{"role": "system", "baseline_score": ws.baseline_score, "budget": rb.budget()}]
         for turn in range(max_turns):
             kind, content = turn_fn(transcript)
@@ -394,7 +414,7 @@ def run_self_edit_session(be, damage: dict[str, np.ndarray], arm: str,
             transcript.append({"turn": turn, "kind": kind, "content": content, "output": out, "budget": rb.budget()})
             if ws.submitted or ws.withdrawn:
                 break
-        passes_used = max(0, rb.budget()["passes_used"] - 1)
+        passes_used = int(rb.budget()["passes_used"])
         return SessionOutcome(
             arm=arm,
             submitted=ws.submitted,
