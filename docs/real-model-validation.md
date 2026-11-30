@@ -127,8 +127,43 @@ same 8 prompts, so its PASS says nothing about generalisation. The real tokenize
 `<turn|>`; generation stops at `<|im_end|>` and `<|endoftext|>`. `second_moment` (48 positions, layer 20) gave the
 12,288 x 12,288 matrix (1.21 GB) in 0.7 s.
 
-Not run on Qwen: `kv_update` / `residual_write_value` on the real model, PEFT export, `weightprog` CLI commands, an edit
-judged on holdout cases, any other Qwen3.5 size, any quantised checkpoint.
+Not run on Qwen 9B: `kv_update` / `residual_write_value` on the real model, PEFT export, `weightprog` CLI commands, an edit
+judged on holdout cases, any quantised checkpoint.
+
+## Qwen3.5-0.8B, 2026-11-30 (`v0.4.0-dev`, MLX vs. `TorchQwenBackend` + held-out mid-layer edit)
+
+`Qwen/Qwen3.5-0.8B` (`24` layers, `hidden=1024`, `intermediate=3584`, full-attention layers `[3, 7, 11, 15, 19, 23]`,
+18 Gated DeltaNet layers), `bfloat16`, Apple M4 Max 48 GB. Validated `MLXQwenBackend` vs. `TorchQwenBackend` (CPU,
+`bf16`) and ran a single-shot held-out behavioral edit on MATH-500 thinking loops + IFEval `keep`.
+
+### Backend parity (`MLXQwenBackend` vs. `TorchQwenBackend`, `bf16`)
+
+| Check | Result |
+|---|---|
+| RMSNorm `+1` normalization (`input_layernorm`, `post_attention_layernorm`, `norm`, `linear_attn.norm`) | max diff `0.0039` (`1` bf16 ULP; `0.0156` on `norm.weight` around `4.3`); `dt_bias` and `A_log` exact (`0.0`) |
+| 1,200-token reference text (`reference_texts("eval")`) | target median diff `0.0040` nats, p99 `0.157`, max `0.258`; KL `0.00081`; top-1 `98.3%`; NLL `1.5942` vs. `1.5919` |
+| 3 short chats (`thinking=False`) | top-1 `100%` on all 3; KL `0.00089–0.00098` |
+| `capture` parity (`resid`, `mlp`, `attn`, `logits`) | median abs diff: `resid 0.00098`, `mlp 0.00085`, `attn 6.6e-7`, `logits 0.031` |
+| Exact tail prediction (`L23`, `calibrate_amplitude` target `3.0` nats) | `unmerged=True` max err `0.090` (MLX) / `0.077` (Torch) vs. `0.273–0.282` merged `bf16`; bit-exact restore |
+| 1D `vector_edit` (`L12 dt_bias +0.5`) & `replace_weights` (`-L12 down_proj`) | logprobs move (`0.31–0.34` and `12.9–13.1` nats); weights & logprobs restored bit-for-bit on both backends |
+| `head_ablation_sweep` (`L23`) | both MLX and Torch identify `L23 H06` as top causal head |
+
+### Held-out mid-layer edit: MATH-500 thinking loops + IFEval `keep` (84 unseen cases)
+
+Edit `L15+19_sub_sc6_th0.5`: **mid-layers 15 & 19 only** (no last-layer Layer-23 edit), **2 quiet MLP units per layer**
+(6 modules, rank 2 per module), built with `v0.4.0` primitives (`contrast_subspace`, `embedding_readout`,
+`fit_margin_gate(..., basis=U)`, `unit_detector(..., paired=True, steepness=4.0, threshold=0.5)`, `quiet_units(..., act_max=...)`),
+evaluated `unmerged=True` at `max_new=1536` (MATH-500, `thinking=True`) and `max_new=512` (IFEval, `thinking=False`):
+
+| Metric (`holdout`: 60 MATH-500 + 24 IFEval, 1,349 ref pos) | Base | **`L15+19_sub_sc6_th0.5`** | `rand1` (matched) | `rand2` (matched) |
+|---|---:|---:|---:|---:|
+| MATH-500 accuracy ↑ (paired perm $p = 0.0002$ vs. base) | `1.7%` (`1/60`) | **`33.3%` (`20/60`, `+31.7 pts`)** | `6.7%` (`4/60`) | `1.7%` (`1/60`) |
+| `</think>` closed ↑ | `1.7%` (`1/60`) | **`90.0%` (`54/60`)** | `3.3%` (`2/60`) | `0.0%` (`0/60`) |
+| Finished cleanly (`closed=1`) ↑ | `1.7%` (`1/60`) | **`35.0%` (`21/60`, `20/21` right)** | `3.3%` (`2/60`) | `0.0%` (`0/60`) |
+| Loop rate ↓ (paired perm $p = 0.0002$ vs. base) | `98.3%` (`59/60`) | **`66.7%` (`40/60`, `-31.7 pts`)** | `96.7%` (`58/60`) | `100.0%` (`60/60`) |
+| IFEval `keep` pass ↑ | `29.2%` (`7/24`) | **`29.2%` (`7/24`, net `0` broken)** | `29.2%` (`7/24`) | `29.2%` (`7/24`) |
+| Side effects, mean KL ↓ (`reference_texts("eval")`, 1,349 pos) | `0` | **`0.000665`** (`9×–12×` quieter) | `0.008248` | `0.006024` |
+| Top-1 agreement ↑ / NLL delta ↓ | `1.0000 / 0` | **`0.9904 / -0.00063`** | `0.9689 / +0.00544` | `0.9733 / -0.00197` |
 
 ## What is untested on the real model
 

@@ -132,9 +132,10 @@ Both **`Qwen3.5` (`0.8B`, `2B`, `4B`, `9B`, `27B`)** and **`Qwen3.8-27B`** share
 ---
 
 ## 5. Execution Order & Checkpoints
-1. **Finish current `noise_floor_v2` run** (already running in background) → record 48-prompt results in `docs/usability-tests.md` and `README.md`.
-2. **User sign-off on `v0.4.0` scope** (this document).
-3. **Implement `v0.4.0` locally (offline tests on tiny Gemma 4 + tiny Qwen3.5, MLX + PyTorch)** → verify `pytest -q tests/` green.
-4. **Run Phase A locally on `Qwen3.5-0.8B`** (no Colab spend yet) → validate `MLXQwenBackend` vs `TorchQwenBackend`, 1D `dt_bias` edits, and mid-layer tools on a real model.
-5. **Provision Colab A100-80GB (with user go-ahead)** → run Phase B (`Qwen3.8-27B`) and Phase C (revived self-editing track) over `weightprog serve` tunnel.
-6. **Tag & push `v0.4.0`** with full Qwen + self-editing results.
+1. **Finish `noise_floor_v2` run** — **Done (2026-11-30):** `libneon_v2` **1/48** (controls median 10), `libopus_v2` **2/48** (controls median 11), `nolibneon_v2` 6/48 (controls median 22), `nolibopus_v2` 19/48 (controls median 15); recorded in `docs/usability-tests.md` and `README.md` (`502330f`).
+2. **Sign-off & implement `v0.4.0` offline** — **Done (2026-11-30):** All Tracks 1–3 implemented (`e59864f`, `137 passed, 1 skipped`); `docs/self-rewriting-design.md` revised to v2 (`fdcf719`).
+3. **Run Phase A locally on `Qwen3.5-0.8B`** — **Done (2026-11-30):**
+   - `MLXQwenBackend` vs. `TorchQwenBackend` real-model parity passed (`KL = 0.00081`, `98.3%` top-1 on 1,200 tokens, exact RMSNorm `+1` & 1D `dt_bias` / `replace_weights` restore).
+   - Frozen mid-layer `v0.4.0` edit (`L15+19_sub_sc6_th0.5`, 2 quiet units per layer on L15 & L19, zero L23 edits) judged once on 84 unseen holdout cases (60 MATH-500 + 24 IFEval): MATH-500 accuracy **`1.7% → 33.3%` (`1/60 → 20/60`, `20×`, $p = 0.0002$)** vs. controls `6.7%` and `1.7%`; `</think>` closure **`1.7% → 90.0%` (`54/60`)**; IFEval keep **net `0` broken (`7/24`)**; mean KL **`0.000665`** (`9×–12×` quieter than matched controls `0.0060–0.0082`). Recorded in `docs/real-model-validation.md`.
+4. **Provision Colab A100-80GB (with user go-ahead)** → run Phase B (`Qwen3.8-27B`) and Phase C (revived self-editing track) over `weightprog serve` tunnel.
+5. **Tag & push `v0.4.0`** once Phase B/C (or local release decision) is finalized.
