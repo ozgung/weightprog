@@ -165,6 +165,20 @@ evaluated `unmerged=True` at `max_new=1536` (MATH-500, `thinking=True`) and `max
 | Side effects, mean KL ↓ (`reference_texts("eval")`, 1,349 pos) | `0` | **`0.000665`** (`9×–12×` quieter) | `0.008248` | `0.006024` |
 | Top-1 agreement ↑ / NLL delta ↓ | `1.0000 / 0` | **`0.9904 / -0.00063`** | `0.9689 / +0.00544` | `0.9733 / -0.00197` |
 
+### Full 500-problem MATH-500 (`max_new=4096`, vLLM `bf16` merged on Colab L4)
+
+To verify the exact same frozen `L15+19_sub_sc6_th0.5` edit (`12,288` weights = `0.0016%` of the model; `realised_fraction_bf16 = 0.99994–1.00021` across all 6 edited modules) at full benchmark scale and full `4,096`-token budget (`vLLM 0.34.0`, greedy `T=0`, `thinking=True`, NVIDIA L4):
+
+| Metric (`MATH-500`, all 500 problems, Levels 1–5) | Base | **`L15+19_sub_sc6_th0.5`** | Delta |
+|---|---:|---:|---:|
+| Accuracy ↑ (paired perm $p < 10^{-4}$) | `4.4%` (`22/500`) | **`30.4%` (`152/500`)** | **`+26.0 pts` (`6.9×`)** |
+| Paired transitions (`base → edit`) | — | **`132` fixed / `2` broken** (`20` both ok, `346` both wrong) | **`66:1` fix:break** |
+| `</think>` closed ↑ | `0.8%` (`4/500`) | **`89.8%` (`449/500`)** | **`+89.0 pts`** |
+| Finished cleanly (`EOS < 4096`) ↑ | `0.8%` (`4/500`) | **`41.8%` (`209/500`, `72.7%` acc when finished)** | **`+41.0 pts`** |
+| Mean output tokens ↓ / wall time | `4,070.5` (`988.1 s`) | **`2,910.6` (`548.5 s`)** | **`-28.5%`** |
+
+By difficulty level: **L1** `20.9% → 60.5%` (`9 → 26/43`), **L2** `8.9% → 50.0%` (`8 → 45/90`), **L3** `1.9% → 33.3%` (`2 → 35/105`), **L4** `1.6% → 24.2%` (`2 → 31/128`), **L5** `0.7% → 11.2%` (`1 → 15/134`).
+
 ## What is untested on the real model
 
 - MPS (torch on Apple GPUs): tested on CPU only.

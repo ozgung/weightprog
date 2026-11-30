@@ -66,6 +66,10 @@ def test_npz_roundtrip_and_original_format(tmp_path, spec, weights):
     assert o.meta["note"] == "orig" and o.rank == 2
     snap = EditSet.snapshot(tmp_path / "edit")
     assert set(snap) == {"layers_5_mlp_down_proj.npz"} and len(next(iter(snap.values()))) == 64
+    # macOS AppleDouble dotfiles (._*.npz) must be ignored by load_dir and snapshot
+    (tmp_path / "edit" / "._layers_5_mlp_down_proj.npz").write_bytes(b"not a zip")
+    assert len(EditSet.load_dir(tmp_path / "edit")) == 1
+    assert EditSet.snapshot(tmp_path / "edit") == snap
 
 
 def test_validation(spec, weights):

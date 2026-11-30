@@ -263,6 +263,8 @@ class EditSet:
             raise FileNotFoundError(d)
         es = cls()
         for f in sorted(d.glob("*.npz")):
+            if f.name.startswith("."):
+                continue
             e = ModuleEdit.from_npz(f)
             if e.module in es:
                 raise EditError(f"two files edit {e.module}")
@@ -295,7 +297,8 @@ class EditSet:
     @staticmethod
     def snapshot(d: str | Path) -> dict[str, str]:
         """{file name: sha256} of the *.npz files in d (pin the exact edit a measurement belongs to)."""
-        return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(Path(d).glob("*.npz"))}
+        return {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                for f in sorted(Path(d).glob("*.npz")) if not f.name.startswith(".")}
 
     # ---- checks ------------------------------------------------------------------------------------------
     def validate(self, spec: ModelSpec | None = None, weights=None, max_rank: int | None = MAX_RANK,
