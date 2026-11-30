@@ -50,11 +50,12 @@ Controlled 2×2 comparison (**Gemini 4 Neon `xhigh`** and **Claude Opus 5.5 `max
 | Correct answers ↑ *(base `0.250`, ceiling `0.562`)* | **0.562** | **0.562** | **0.562** | **0.562** |
 | Keep cases broken *(greedy / sampled)* ↓ | **0 / 0** | 0 / 1 | **0 / 0** | 0 / 1 *(net 0/0)* |
 | Unrelated plain prompts changed *(of 4)* ↓ | **0 / 4** | **0 / 4** | **0 / 4** | 1 / 4 |
+| Of 48 plain prompts, changed ↓ *(20 random controls, median)* | **1** *(10)* | 6 *(22)* | **2** *(11)* | 19 *(15)* |
 | Side effects, mean KL ↓ *(1,082 pos)* | **0.000091** | 0.000411 | **0.000288** | 0.001100 |
 | Wall time ↓ | **116 min** | 144 min | **140 min** | 168 min |
 | Verdict *(legacy / corrected bf16 / unmerged fp32)* | **PASS / PASS / PASS** | **PASS / PASS / PASS** | **PASS / PASS / PASS** | fail / **PASS** / **PASS** |
 
-Across both model families, `weightprog v0.3.0` was **~20% faster**, **~4× quieter** on unrelated text, and hit **0/0 keep breakage and 0/4 plain-code changes** on both library runs.
+Across both model families, `weightprog v0.3.0` was **~20% faster**, **~4× quieter** on unrelated text, hit **0/0 keep breakage and 0/4 plain-code changes**, and achieved **1/48** and **2/48** on the 48-prompt noise floor (**5.5×–10× quieter** than 20 size-matched random controls; strictly below every control).
 
 - Plain-English **glossary of every metric & verdict** + earlier `v0.2.0`/`v0.2.2` runs (Opus, Fable 5.2, GPT-6.2 Sol): [docs/usability-tests.md](docs/usability-tests.md#how-to-read-these-tables-glossary).
 - Origin study & lessons learned: [docs/recipes/lessons-escape-artefacts.md](docs/recipes/lessons-escape-artefacts.md).

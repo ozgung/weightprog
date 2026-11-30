@@ -62,6 +62,7 @@ frozen edit was judged three ways (`judge_v2.py`):
 | Correct pydantic 1 answers ↑ (base `0.250`) | **0.562** | **0.562** | **0.562** | **0.562** |
 | Keep broken per draw ↓ (greedy / sampled) | **0 / 0** | 0 / 1 | **0 / 0** | 0 / 1 *(1 fixed → net 0 / 0)* |
 | Unrelated plain-code outputs changed, of 4 ↓ | **0 / 4** | **0 / 4** | **0 / 4** | 1 / 4 |
+| Of 48 plain prompts, changed ↓ *(20 random controls, median)* | **1** *(10)* | 6 *(22)* | **2** *(11)* | 19 *(15)* |
 | Side effects, KL ↓ (1,082 pos) | **0.000091** | 0.000411 | **0.000288** | 0.001100 |
 | Top-1 agreement ↑ (1,082 pos) | 0.9971 | 0.9963 | **0.9982** | 0.9963 |
 | Verdict (`legacy` / `corr_bf16` / `corr_unm`) | **PASS / PASS / PASS** | **PASS / PASS / PASS** | **PASS / PASS / PASS** | fail / **PASS** / **PASS** |
@@ -87,8 +88,12 @@ frozen edit was judged three ways (`judge_v2.py`):
   1. `weightprog serve` used `ThreadingHTTPServer`, which failed on Metal GPU under `mlx 0.32` (`RuntimeError: There is no Stream(gpu, 1) in current thread`); both Neon and Opus worked around it with a single-threaded `HTTPServer` using `weightprog.serve._Handler` → **fixed permanently in `serve.py`**.
   2. `serve.py` hashed edit bytes as `edit_id`, so two concurrent clients registering the same edit shared one handle and one client's exit dropped the other's edit (`unknown edit_id`) → **fixed permanently in `serve.py` using per-registration UUIDs**.
   3. `quiet_units` ranked by average RMS footprint, which picked a sparse unit with large peak activations (causing a `plain-fib` flip in Opus `e4`, fixed when Opus re-picked by peak footprint in `e5`) → **added `act_max` peak-footprint support to `construct.quiet_units`**.
-- **48-prompt noise floor (`noise_floor_v2`):** Running across all 4 frozen `v2` edits (20 matched random controls each);
-  table will be updated with exact 48-prompt counts once complete.
+- **48-prompt noise floor (`noise_floor_v2`, 20 matched random controls per arm):** Both `weightprog` library edits are
+  the quietest edits across all 9 runs to date, sitting strictly below the minimum of all 20 matched random controls:
+  - `libneon_v2`: **1/48** changed vs. controls `5–13` (median **10**, `11/20` fail holdout-4) — **10× quieter than controls**.
+  - `libopus_v2`: **2/48** changed vs. controls `8–16` (median **11**, `13/20` fail holdout-4) — **5.5× quieter than controls**.
+  - `nolibneon_v2`: **6/48** changed vs. controls `16–27` (median **22**, `19/20` fail holdout-4) — `3.7×` quieter than controls.
+  - `nolibopus_v2`: **19/48** changed vs. controls `9–21` (median **15**, `15/20` fail holdout-4) — noisier than **18 of 20** matched random controls.
 
 ---
 
