@@ -1,6 +1,15 @@
-# weightprog
+<p align="center">
+  <img src="docs/assets/header.png" alt="weightprog — Direct Weight Editing, No Gradient Training" width="100%">
+</p>
 
-**Fix a specific behaviour in Gemma 4 or Qwen3.5 by editing its weights directly—no gradient training, no fine-tuning loop.**
+<p align="center">
+  <a href="https://github.com/ozgung/weightprog/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/version-0.3.0-38BDF8?style=flat-square" alt="version 0.3.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-F59E0B?style=flat-square" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-64748B?style=flat-square" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/backends-MLX%20%7C%20PyTorch-0F172A?style=flat-square" alt="MLX and PyTorch">
+</p>
+
+<h3 align="center">Fix a specific behaviour in Gemma 4 or Qwen3.5 by editing its weights directly—no gradient training, no fine-tuning loop.</h3>
 
 Hand this repository to a coding agent (Claude Code, Codex, Antigravity CLI, etc.) with a description of what you want changed. `weightprog` gives the agent fast activation probes, closed-form and convex-subproblem edit constructors (`W' = W + B @ A`), a resident model server, honest evaluation against matched random edits, and PEFT LoRA export.
 
