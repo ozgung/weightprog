@@ -93,6 +93,14 @@ def test_quiet_units_logit_footprint():
     assert raw_best[0] == 1       # raw norm picks unit 1
     assert scaled_best[0] == 0    # logit-footprint weighting picks unit 0
 
+    # Peak-activation guard avoids sparse units with small RMS but huge peak activations
+    W_eq = np.eye(4)
+    rms_sparse = np.array([0.05, 0.20, 1.0, 1.0])
+    max_sparse = np.array([20.0, 0.25, 1.0, 1.0])
+    assert quiet_units(W_eq, rms_sparse, 1)[0] == 0
+    assert quiet_units(W_eq, rms_sparse, 1, act_max=max_sparse)[0] == 1
+    assert quiet_units(W_eq, None, 1, act_max=max_sparse)[0] == 1
+
 
 def test_dual_null_space_and_anchor_refit():
     rng = np.random.default_rng(13)
@@ -292,6 +300,15 @@ def test_resident_server_and_remote_backend(tmp_path):
                 g_r = rem.generate(ids, max_new=6, draws=1, seeds=[0])[0].tokens
             assert np.allclose(lp_l, lp_r, atol=1e-5)
             assert g_l == g_r
+
+        # Two concurrent clients registering the same EditSet must get independent handles
+        rem2 = open_model(url)
+        with rem.edits(es, unmerged=True):
+            with rem2.edits(es, unmerged=True):
+                lp_both = rem2.logprobs(ids, pos)
+            # Exiting rem2 must NOT drop rem's active edit_id
+            lp_still = rem.logprobs(ids, pos)
+        assert np.allclose(lp_both, lp_still, atol=1e-6)
 
         # End-to-end evaluate.run and side_effects work transparently over RemoteBackend
         cases = [Case(id="c1", prompt="abc", role="target", split="tune", group="g1", max_new=4, good="a", bad="z")]

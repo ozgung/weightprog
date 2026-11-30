@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import hashlib
 import io
 import json
 import threading
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -86,9 +86,11 @@ def _decode_patch_resid(raw: dict | None) -> dict[int, dict[int, np.ndarray]] | 
     return {int(l): {int(p): _from_npy_bytes(base64.b64decode(b64)) for p, b64 in pm.items()} for l, pm in raw.items()}
 
 
-class _ModelHTTPServer(ThreadingHTTPServer):
+class _ModelHTTPServer(HTTPServer):
+    """Single-threaded HTTP server so every model call runs on the thread that loaded the backend
+    (required by MLX 0.32+, whose Metal GPU streams are thread-local)."""
+
     allow_reuse_address = True
-    daemon_threads = True
 
     def __init__(self, addr, backend):
         self.backend = backend
@@ -147,7 +149,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/register_edit":
                 es = _unpack_edit_set(body)
-                eid = hashlib.sha1(body).hexdigest()[:16]
+                # Unique handle per registration so two clients sharing the same edit cannot drop each other's id
+                eid = uuid.uuid4().hex[:16]
                 with self.server.lock:
                     self.server.registered_edits[eid] = es
                 self._send_json(200, {"edit_id": eid})

@@ -24,9 +24,10 @@ Help me change a behaviour of Gemma 4 E4B by editing its weights with weightprog
 (https://github.com/ozgung/weightprog). Clone it, read AGENTS.md and follow it.
 ```
 
-Status: alpha (0.2). Run on real Gemma 4 E4B: the backends (checked against the study's generations), the
-evaluation, several probes and constructors, and LoRA export ([docs/real-model-validation.md](docs/real-model-validation.md)).
-The rest is tested on tiny random Gemma 4 models.
+Status: alpha (0.3). Run on real Gemma 4 E4B: the backends (checked against the study's generations), the
+evaluation, several probes and constructors, `weightprog serve`, unmerged adapter evaluation, and LoRA export
+([docs/real-model-validation.md](docs/real-model-validation.md)). Dense Qwen3.5 is also supported on MLX (checked on
+the real 9B). The rest is tested on tiny random Gemma 4 and Qwen3.5 models.
 
 ## Install
 
@@ -78,11 +79,12 @@ checks the exact prediction against two forward passes, and builds and exports a
 ## Command line
 
 ```bash
-weightprog census --model-dir M --cases cases.jsonl --split tune -v           # how the base model behaves
-weightprog eval --model-dir M --cases cases.jsonl --split tune --edit edit/ --controls 2 --side-effects --report r.json
+weightprog serve --model-dir M --port 8765                                     # keep one model resident (ms client connect)
+weightprog census --model-dir M --cases cases.jsonl --split tune -v            # how the base model behaves
+weightprog eval --server http://127.0.0.1:8765 --cases cases.jsonl --split tune --edit edit/ --controls 2 --side-effects --unmerged --report r.json
 weightprog render --cases cases.jsonl --model-dir M --id case-7                # the exact prompt text
 weightprog validate-edit edit/ --model-dir M
-weightprog export-peft edit/ adapter/                                          # PEFT LoRA, delta == B @ A exactly
+weightprog export-peft edit/ adapter/ --max-rank 128                           # PEFT LoRA, delta == B @ A (or SVD-compressed)
 weightprog tiny /tmp/tiny                                                      # a tiny random checkpoint for dry runs
 ```
 
@@ -94,8 +96,9 @@ weightprog tiny /tmp/tiny                                                      #
 | `weightprog.target` | cases: prompt or chat messages, role (target / keep), split, group, a rule (regexes, a check function, or a contrast pair) |
 | `weightprog.evaluate` | `open_model`, `run` (all cases under all arms, paired seeds), `side_effects` (KL and NLL on held-apart reference text), `compare` + `Criteria` (target vs base and every matched control, keep limits, side effects; verdict PASS / FAIL / INCOMPLETE) |
 | `weightprog.probe` | `divergence` and `decision_from_text` (the deciding token), `margins`, `collect_tail`, `layer_sweep` and `readout` (where is the choice readable?), `patch_effect` / `patch_sweep` (where is it caused?), `measure_logit_shift` |
-| `weightprog.construct` | closed-form constructors: gate + direction edits, key -> value updates (`kv_update`), unit patching, null-space restriction, residual-direction writes, direction ablation, and `predict_logit_shift` (exact for the last layer); see [Methods](#methods) |
-| `weightprog.edits` | `ModuleEdit` / `EditSet` (npz with `module, B, A, meta`), validation (modules, shapes, rank <= 128), `realised_fraction` (what survives the bfloat16 cast), `export_peft` |
+| `weightprog.construct` | closed-form and convex-subproblem constructors: rectified `unit_detector` / `unit_patch` + `fit_margin_gate` + `constant_readout`, gate + direction edits, SVD-compressed `kv_update`, dual-form AlphaEdit `null_space_projector`, `residual_write_value`, direction ablation (`quiet_units`), and `predict_logit_shift` (exact for the last layer); see [Methods](#methods) |
+| `weightprog.edits` | `ModuleEdit` / `EditSet` (npz with `module, B, A, meta`), QR+SVD `compress_factors`, validation (modules, shapes, default `MAX_RANK = 512`), `realised_fraction`, `export_peft(..., max_rank=...)` |
+| `weightprog.serve` | resident single-threaded HTTP model worker (`weightprog serve`) and transparent `RemoteBackend` (`open_model("http://...")`) |
 | `weightprog.controls` | matched random edits: same modules, ranks and per-module Frobenius norm, seeded |
 | `weightprog.prompts` | `render_chat`: the checkpoint's own chat template (fallback: Gemma 4's turn layout) |
 | `skills/` | Agent Skills: `weight-editing` (the workflow), `gemma4-internals` (architecture facts that matter for edits) |
@@ -131,6 +134,31 @@ With the library, Opus built a cleaner edit than without it; for GPT-6.2 Sol the
 three failures came from one narrow check (four unrelated prompts must keep their output), which random edits of the
 same size also often fail. One run per arm cannot separate these differences from chance. Details, side effects and
 timing: [docs/usability-tests.md](docs/usability-tests.md).
+
+### Updated tests on v0.3.0 (29–30 November 2026)
+
+After removing competition-inherited self-imposed limits ([docs/audit-self-imposed-rules.md](docs/audit-self-imposed-rules.md))
+and adding the v0.3.0 toolkit (`weightprog serve`, `unit_detector`, `fit_margin_gate`, `constant_readout`, logit-footprint
+`quiet_units`, dual-form `null_space_projector`, unmerged float32 evaluation, and calibrated `Criteria`), we ran a paired
+2×2 test on the exact same frozen 54 held-out E4B Pydantic cases across **Gemini 4 Neon (`xhigh`)** and **Claude Opus 5.5 (`max`)**,
+judged under both the legacy merged-bf16 criteria and the corrected merged/unmerged criteria:
+
+| 54 held-out cases (v0.3.0) | Neon, library | Neon, no library | Opus, library | Opus, no library |
+|---|---:|---:|---:|---:|
+| Wrong-version answers ↓ (base `0.292`) | **0.000** | **0.000** | **0.000** | **0.000** |
+| Correct answers ↑ (base `0.250`) | **0.562** | **0.562** | **0.562** | **0.562** |
+| Keep broken per draw ↓ (greedy / sampled) | **0 / 0** | 0 / 1 | **0 / 0** | 0 / 1 *(net 0 / 0)* |
+| Unrelated plain outputs changed (of 4) ↓ | **0 / 4** | **0 / 4** | **0 / 4** | 1 / 4 |
+| Side effects, KL ↓ (1,082 pos) | **0.000091** | 0.000411 | **0.000288** | 0.001100 |
+| Wall time ↓ | **116 min** | 144 min | **140 min** | 168 min |
+| Verdict (`legacy` / `corrected_bf16` / `unmerged`) | **PASS / PASS / PASS** | **PASS / PASS / PASS** | **PASS / PASS / PASS** | fail / **PASS** / **PASS** |
+
+Across both model families, v0.3.0 was **~20% faster** (`116` vs. `144 min` for Neon; `140` vs. `168 min` for Opus),
+**~4× quieter** on unrelated text (`KL 0.000091` vs. `0.000411` and `0.000288` vs. `0.001100`), and achieved **0/0 keep
+breakage and 0/4 plain flips** on both library arms. The runs also surfaced three real-model issues (MLX 0.32
+thread-local GPU streams in `weightprog serve`, shared edit-id collisions across concurrent clients, and sparse
+high-peak units in `quiet_units`) that are now permanently fixed in `v0.3.0`. Full breakdown:
+[docs/usability-tests.md](docs/usability-tests.md).
 
 ## Methods
 
@@ -181,7 +209,7 @@ To cite the library itself:
   author  = {Genc, Ozgun},
   title   = {{weightprog: closed-form weight editing for Gemma 4, with matched-control evaluation}},
   year    = {2026},
-  version = {0.2.3},
+  version = {0.3.0},
   url     = {https://github.com/ozgung/weightprog},
   license = {Apache-2.0}
 }
