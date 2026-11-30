@@ -157,8 +157,8 @@ Across both model families, v0.3.0 was **~20% faster** (`116` vs. `144 min` for 
 **~4× quieter** on unrelated text (`KL 0.000091` vs. `0.000411` and `0.000288` vs. `0.001100`), and achieved **0/0 keep
 breakage and 0/4 plain flips** on both library arms. The runs also surfaced three real-model issues (MLX 0.32
 thread-local GPU streams in `weightprog serve`, shared edit-id collisions across concurrent clients, and sparse
-high-peak units in `quiet_units`) that are now permanently fixed in `v0.3.0`. Full breakdown:
-[docs/usability-tests.md](docs/usability-tests.md).
+high-peak units in `quiet_units`) that are now permanently fixed in `v0.3.0`. Full breakdown and a plain-English
+**glossary of every metric**: [docs/usability-tests.md#how-to-read-these-tables-glossary](docs/usability-tests.md#how-to-read-these-tables-glossary).
 
 ## Methods
 
