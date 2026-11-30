@@ -131,11 +131,43 @@ class MLXBackend(BackendBase):
                 if k not in self.params:
                     raise KeyError(f"edit module {e.module} not in the model")
                 W = self.params[k]
-                D = mx.array(e.B.astype(np.float32)) @ mx.array(e.A.astype(np.float32))
+                if e.is_vector:
+                    d_np = e.delta().astype(np.float32)
+                    if d_np.size == int(W.size) and tuple(d_np.shape) != tuple(W.shape):
+                        d_np = d_np.reshape(tuple(W.shape))
+                    D = mx.array(d_np)
+                else:
+                    D = mx.array(e.B.astype(np.float32)) @ mx.array(e.A.astype(np.float32))
                 if tuple(D.shape) != tuple(W.shape):
                     raise ValueError(f"edit shape {tuple(D.shape)} != {tuple(W.shape)} for {e.module}")
                 originals.setdefault(k, W)
                 new = (W.astype(mx.float32) + D).astype(W.dtype)
+                self.model.update(tree_unflatten([(k, new)]))
+                self.params[k] = new
+            mx.eval(self.model.parameters())
+        except Exception:
+            self._restore(originals)
+            raise
+        return originals
+
+    def _replace(self, weights: dict[str, np.ndarray]) -> dict:
+        mx = self.mx
+        from mlx.utils import tree_unflatten
+
+        originals = {}
+        try:
+            for name, arr in weights.items():
+                k = self._key(name)
+                if k not in self.params:
+                    raise KeyError(f"weight {name} not in the model")
+                W = self.params[k]
+                v = np.asarray(arr, dtype=np.float32)
+                if v.size == int(W.size) and tuple(v.shape) != tuple(W.shape) and W.ndim <= 1:
+                    v = v.reshape(tuple(W.shape))
+                if tuple(v.shape) != tuple(W.shape):
+                    raise ValueError(f"replacement shape {tuple(v.shape)} != {tuple(W.shape)} for {name}")
+                originals.setdefault(k, W)
+                new = mx.array(v).astype(W.dtype)
                 self.model.update(tree_unflatten([(k, new)]))
                 self.params[k] = new
             mx.eval(self.model.parameters())
@@ -161,10 +193,14 @@ class MLXBackend(BackendBase):
         attr = parts[-1]
         return obj, attr, getattr(obj, attr)
 
-    def _apply_unmerged(self, edit_set) -> list:
+    def _apply_unmerged(self, edit_set) -> tuple[list, dict]:
         mx = self.mx
         grouped: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+        vec_edits = []
         for e in edit_set:
+            if e.is_vector:
+                vec_edits.append(e)
+                continue
             k = self._key(e.module)
             if k not in self.params:
                 raise KeyError(f"edit module {e.module} not in the model")
@@ -191,7 +227,10 @@ class MLXBackend(BackendBase):
                 return getattr(self._base, name)
 
         restores = []
+        vec_orig = {}
         try:
+            if vec_edits:
+                vec_orig = self._apply(vec_edits)
             for mod, (Bs, As) in grouped.items():
                 parent, attr, orig = self._resolve_linear(mod)
                 B_cat = np.concatenate(Bs, axis=1)
@@ -202,13 +241,16 @@ class MLXBackend(BackendBase):
                 setattr(parent, attr, _UnmergedLinear(orig, B_t, A_t))
                 restores.append((parent, attr, orig))
         except Exception:
-            self._restore_unmerged(restores)
+            self._restore_unmerged((restores, vec_orig))
             raise
-        return restores
+        return restores, vec_orig
 
-    def _restore_unmerged(self, restores: list) -> None:
+    def _restore_unmerged(self, state) -> None:
+        restores, vec_orig = state
         for parent, attr, orig in reversed(restores):
             setattr(parent, attr, orig)
+        if vec_orig:
+            self._restore(vec_orig)
 
     # ---- native forward ------------------------------------------------------------------------------------
     def _prefill(self, ids: Sequence[int]):

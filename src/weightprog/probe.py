@@ -216,3 +216,93 @@ def readout(acts: np.ndarray, labels: np.ndarray, lam: float = 1.0, folds: int =
         w = ridge(X[tr] - mu, y[tr] - y[tr].mean(), lam)
         scores[te] = (X[te] - mu) @ w
     return auc(scores, y)
+
+
+def ablation_kl_floor(backend, layer: int, units: Sequence[int], edit_set=None,
+                      texts: Sequence[str] | None = None, *, chunk: int = 64, bos: str = "<bos>",
+                      unmerged: bool = False) -> dict:
+    """Decompose side-effect KL of a unit-patched edit into:
+      1. `ablation_kl_mean`: the unavoidable KL floor from zeroing `down_proj[:, units]`, and
+      2. `gate_leakage_kl_mean = edit_kl_mean - ablation_kl_mean` (when `edit_set` is passed): extra KL caused by the
+         new detector firing on ordinary reference text (near 0 means the gate stays dead-quiet on reference text)."""
+    from .edits import EditSet, ModuleEdit
+    from .evaluate import side_effects
+    from .names import module_name
+
+    u = np.asarray(units, dtype=np.int64)
+    if len(u) == 0:
+        raise ValueError("units must be non-empty")
+    dname = module_name(layer, "down_proj")
+    Wd = np.asarray(backend.read_weight(dname), dtype=np.float32)
+    E = np.zeros((len(u), Wd.shape[1]), dtype=np.float32)
+    E[np.arange(len(u)), u] = 1.0
+    abl_es = EditSet([ModuleEdit(dname, -Wd[:, u], E, {"construct": "ablation_floor", "units": u.tolist()})])
+    arms = {"ablation": abl_es}
+    if edit_set is not None:
+        arms["edit"] = edit_set
+    se = side_effects(backend, arms, texts=texts, chunk=chunk, bos=bos, unmerged=unmerged)
+    ab = se["ablation"]
+    out = {"layer": int(layer), "units": u.tolist(), "ablation_kl_mean": ab["kl_mean"],
+           "ablation_kl_p95": ab["kl_p95"], "ablation_top1_agree": ab["top1_agree"],
+           "ablation_nll_delta": ab["nll_delta"], "n_positions": ab["n_positions"]}
+    if "edit" in se:
+        ed = se["edit"]
+        out.update({"edit_kl_mean": ed["kl_mean"], "edit_kl_p95": ed["kl_p95"],
+                    "edit_top1_agree": ed["top1_agree"], "edit_nll_delta": ed["nll_delta"],
+                    "gate_leakage_kl_mean": float(ed["kl_mean"] - ab["kl_mean"])})
+    return out
+
+
+def head_ablation_sweep(backend, items: Sequence[tuple[Sequence[int], int, int]],
+                        layers: Sequence[int] | None = None, *, scale: float = 0.0,
+                        unmerged: bool = False) -> list[dict]:
+    """Causal attention-head attribution: measure the change in mean `log P(good) - log P(bad)` across
+    `items = [(ids, good_id, bad_id), ...]` when each head in `layers` (default: all `self_attn` layers; Qwen
+    `linear_attn` layers are skipped automatically) is scaled by `scale` (`0.0` = zero-ablation).
+
+    Returns records sorted by `abs_effect` descending so the highest-leverage heads appear first."""
+    from .construct.attention import head_scale_edit
+    from .edits import EditSet
+
+    spec = backend.spec
+    cand = list(range(spec.n_layers)) if layers is None else [int(L) for L in layers]
+    self_layers = [L for L in cand if spec.has_self_attn(L)]
+    base = margins(backend, items)
+    base_mean = float(base.mean())
+    out = []
+    for L in self_layers:
+        for h in range(spec.n_heads):
+            es = EditSet([head_scale_edit(backend.read_weight, spec, L, h, scale)])
+            with (backend.edits(es, unmerged=True) if unmerged else backend.edits(es)):
+                m = margins(backend, items)
+            abl_mean = float(m.mean())
+            delta = abl_mean - base_mean
+            out.append({"layer": L, "head": h, "scale": float(scale), "base_margin": base_mean,
+                        "ablated_margin": abl_mean, "delta_margin": delta, "abs_effect": abs(delta)})
+    out.sort(key=lambda r: r["abs_effect"], reverse=True)
+    return out
+
+
+def head_attention_summary(backend, ids: Sequence[int], position: int,
+                           layers: Sequence[int] | None = None, top_k: int = 5) -> list[dict]:
+    """Summarize which earlier tokens each attention head attends to most strongly at `position` across
+    `self_attn` layers (`linear_attn` layers on Qwen are skipped)."""
+    spec = backend.spec
+    cand = list(range(spec.n_layers)) if layers is None else [int(L) for L in layers]
+    self_layers = [L for L in cand if spec.has_self_attn(L)]
+    if not self_layers:
+        return []
+    ids_l = [int(t) for t in ids]
+    cap = backend.capture(ids_l, [int(position)], what={"attn"}, attn_layers=self_layers)
+    attn = cap["attn"]  # [n_layers_req, n_heads, 1, L]
+    tok = backend.tokenizer
+    out = []
+    for li, L in enumerate(self_layers):
+        for h in range(attn.shape[1]):
+            w = attn[li, h, 0]
+            k = min(int(top_k), len(w))
+            top = np.argsort(-w)[:k]
+            out.append({"layer": L, "head": h, "position": int(position),
+                        "top_sources": [{"pos": int(p), "token_id": int(ids_l[p]),
+                                         "piece": tok.decode([ids_l[p]]), "weight": float(w[p])} for p in top]})
+    return out

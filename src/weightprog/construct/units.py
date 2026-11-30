@@ -75,30 +75,47 @@ def unit_patch(read_weight: Callable[[str], np.ndarray], layer: int, units: Sequ
 def unit_detector(read_weight: Callable[[str], np.ndarray], layer: int, units: Sequence[int],
                   gate_direction: np.ndarray, write_direction: np.ndarray, up_direction: np.ndarray, *,
                   bias_direction: np.ndarray | None = None, threshold: float = 0.0, paired: bool = False,
-                  pair_shift: float = 1.0, note: str = "") -> EditSet:
+                  pair_shift: float = 1.0, steepness: float = 1.0, up_scale: float = 1.0,
+                  up_threshold: float = 0.0, up_bias_direction: np.ndarray | None = None,
+                  note: str = "") -> EditSet:
     """High-level GeGLU / SwiGLU detector-writer built on `unit_patch`.
 
     - `gate_direction` [H]: detector vector over `mlp_input` (e.g. from `fit_margin_gate`).
     - `write_direction` [H]: total vector added to `down_proj` output when the detector fires (~1.0).
-    - `up_direction` [H]: `up_proj` row (typically `constant_readout(x_keep)` so up . x ~= 1).
+    - `up_direction` [H]: `up_proj` row — either `constant_readout(x_keep)` (~1 on ordinary rows) or a second
+      condition detector `g_B` for a single-unit multiplicative AND-gate `act(g_A . x) * ((g_B - up_threshold c0) . x)`.
     - `bias_direction` [H] & `threshold`: optional synthetic bias shift `g_eff = gate_direction - threshold * bias_direction`.
+    - `up_bias_direction` [H] & `up_threshold`: optional synthetic bias shift on `up_direction` (defaults to `bias_direction`).
+    - `steepness` (`gamma > 0`, default 1.0): multiplies gate pre-activations by `gamma` and divides `down_proj` by `gamma`.
+      In `paired=True` mode, larger `steepness` (e.g. 3.0-5.0) shrinks the GELU/SiLU negative-lobe zone by `1 / gamma`
+      and sharpens the ramp-to-plateau transition.
+    - `up_scale` (default 1.0): multiplies `up_proj` by `up_scale` and divides `down_proj` by `up_scale` (keeps the
+      output identical while balancing gate/up vs. down_proj norms against bf16 rounding).
     - `paired=True`: requires an even number of units (2m) and a `bias_direction` (defaults to `up_direction`).
-      Each pair (2j, 2j+1) computes `[act(z) - act(z - pair_shift)] / pair_shift * (up . x) * (write_direction / m)`,
+      Each pair (2j, 2j+1) computes `[act(gamma z) - act(gamma (z - pair_shift))] / (gamma pair_shift) * (up . x) * (write_direction / m)`,
       which cancels GELU/SiLU's negative lobe on keep rows and saturates cleanly at `write_direction` on strong positives."""
     u = np.asarray(units, dtype=np.int64)
     k = len(u)
     if k < 1:
         raise ValueError("need at least 1 unit")
+    gamma = float(steepness)
+    if gamma <= 0:
+        raise ValueError("steepness must be positive")
+    u_sc = float(up_scale)
+    if u_sc == 0.0:
+        raise ValueError("up_scale must be non-zero")
     g = np.asarray(gate_direction, dtype=np.float64).reshape(-1)
     d = np.asarray(write_direction, dtype=np.float64).reshape(-1)
     up = np.asarray(up_direction, dtype=np.float64).reshape(-1)
     c0 = up if bias_direction is None else np.asarray(bias_direction, dtype=np.float64).reshape(-1)
+    c0_up = c0 if up_bias_direction is None else np.asarray(up_bias_direction, dtype=np.float64).reshape(-1)
     g_eff = g - float(threshold) * c0 if threshold != 0.0 else g
+    up_eff = (up - float(up_threshold) * c0_up if up_threshold != 0.0 else up) * u_sc
 
     if not paired:
-        gate_rows = np.tile(g_eff[None, :], (k, 1))
-        up_rows = np.tile(up[None, :], (k, 1))
-        down_cols = np.tile((d / k)[:, None], (1, k))
+        gate_rows = np.tile((gamma * g_eff)[None, :], (k, 1))
+        up_rows = np.tile(up_eff[None, :], (k, 1))
+        down_cols = np.tile((d / (k * gamma * u_sc))[:, None], (1, k))
     else:
         if k % 2 != 0:
             raise ValueError(f"paired=True requires an even number of units, got {k}")
@@ -106,17 +123,18 @@ def unit_detector(read_weight: Callable[[str], np.ndarray], layer: int, units: S
             raise ValueError("pair_shift must be positive")
         m = k // 2
         gate_rows = np.empty((k, g.shape[0]), dtype=np.float64)
-        up_rows = np.tile(up[None, :], (k, 1))
+        up_rows = np.tile(up_eff[None, :], (k, 1))
         down_cols = np.empty((d.shape[0], k), dtype=np.float64)
-        col = d / (m * float(pair_shift))
+        col = d / (m * float(pair_shift) * gamma * u_sc)
         for j in range(m):
-            gate_rows[2 * j] = g_eff
-            gate_rows[2 * j + 1] = g_eff - float(pair_shift) * c0
+            gate_rows[2 * j] = gamma * g_eff
+            gate_rows[2 * j + 1] = gamma * (g_eff - float(pair_shift) * c0)
             down_cols[:, 2 * j] = col
             down_cols[:, 2 * j + 1] = -col
     es = unit_patch(read_weight, layer, u, gate_rows, up_rows, down_cols, note=note)
     for e in es:
-        e.meta.update({"construct": "unit_detector", "paired": bool(paired), "threshold": float(threshold)})
+        e.meta.update({"construct": "unit_detector", "paired": bool(paired), "threshold": float(threshold),
+                       "steepness": gamma, "up_scale": u_sc, "up_threshold": float(up_threshold)})
     return es
 
 

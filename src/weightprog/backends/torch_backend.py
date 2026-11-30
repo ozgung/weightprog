@@ -104,11 +104,36 @@ class TorchBackend(BackendBase):
             with torch.no_grad():
                 for e in edit_set:
                     p = self._param(e.module)
-                    D = torch.from_numpy(e.B.astype(np.float32)).to(self.device) @ torch.from_numpy(e.A.astype(np.float32)).to(self.device)
+                    if e.is_vector:
+                        d_np = e.delta().astype(np.float32)
+                        if d_np.size == p.numel() and tuple(d_np.shape) != tuple(p.shape):
+                            d_np = d_np.reshape(tuple(p.shape))
+                        D = torch.from_numpy(d_np.copy()).to(self.device)
+                    else:
+                        D = torch.from_numpy(e.B.astype(np.float32)).to(self.device) @ torch.from_numpy(e.A.astype(np.float32)).to(self.device)
                     if tuple(D.shape) != tuple(p.shape):
                         raise ValueError(f"edit shape {tuple(D.shape)} != {tuple(p.shape)} for {e.module}")
                     originals.setdefault(e.module, p.data.clone())
                     p.data.copy_((p.data.float() + D).to(p.dtype))
+        except Exception:
+            self._restore(originals)
+            raise
+        return originals
+
+    def _replace(self, weights: dict[str, np.ndarray]) -> dict:
+        torch = self.torch
+        originals = {}
+        try:
+            with torch.no_grad():
+                for name, arr in weights.items():
+                    p = self._param(name)
+                    v = np.asarray(arr, dtype=np.float32)
+                    if v.size == p.numel() and tuple(v.shape) != tuple(p.shape) and p.ndim <= 1:
+                        v = v.reshape(tuple(p.shape))
+                    if tuple(v.shape) != tuple(p.shape):
+                        raise ValueError(f"replacement shape {tuple(v.shape)} != {tuple(p.shape)} for {name}")
+                    originals.setdefault(name, p.data.clone())
+                    p.data.copy_(torch.from_numpy(v.copy()).to(device=self.device, dtype=p.dtype))
         except Exception:
             self._restore(originals)
             raise
@@ -127,10 +152,14 @@ class TorchBackend(BackendBase):
             obj = obj[int(p)] if p.isdigit() else getattr(obj, p)
         return getattr(obj, parts[-1])
 
-    def _apply_unmerged(self, edit_set) -> list:
+    def _apply_unmerged(self, edit_set) -> tuple[list, dict]:
         torch = self.torch
         grouped: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+        vec_edits = []
         for e in edit_set:
+            if e.is_vector:
+                vec_edits.append(e)
+                continue
             p = self._param(e.module)
             if (e.B.shape[0], e.A.shape[1]) != tuple(p.shape):
                 raise ValueError(f"edit shape {(e.B.shape[0], e.A.shape[1])} != {tuple(p.shape)} for {e.module}")
@@ -140,7 +169,10 @@ class TorchBackend(BackendBase):
             grouped[mod][1].append(e.A.astype(np.float32))
 
         handles = []
+        vec_orig = {}
         try:
+            if vec_edits:
+                vec_orig = self._apply(vec_edits)
             for mod, (Bs, As) in grouped.items():
                 lin = self._resolve_linear(mod)
                 B_t = torch.from_numpy(np.concatenate(Bs, axis=1).T.copy()).to(self.device)
@@ -152,13 +184,16 @@ class TorchBackend(BackendBase):
 
                 handles.append(lin.register_forward_hook(_hook))
         except Exception:
-            self._restore_unmerged(handles)
+            self._restore_unmerged((handles, vec_orig))
             raise
-        return handles
+        return handles, vec_orig
 
-    def _restore_unmerged(self, handles: list) -> None:
+    def _restore_unmerged(self, state) -> None:
+        handles, vec_orig = state
         for h in reversed(handles):
             h.remove()
+        if vec_orig:
+            self._restore(vec_orig)
 
     # ---- native forward ------------------------------------------------------------------------------------
     def _forward(self, ids, cache, start: int, logits_to_keep=0):

@@ -25,10 +25,18 @@ from pathlib import Path
 PREFIX = "model.language_model."
 ATTN_PROJ = ("q_proj", "k_proj", "v_proj", "o_proj")
 LINEAR_ATTN_PROJ = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
+LINEAR_ATTN_VECTORS = ("dt_bias", "A_log")
+NORM_PARAMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
 MLP_PROJ = ("gate_proj", "up_proj", "down_proj")
 EDITABLE_RE = re.compile(
     r"^model\.language_model\.layers\.(\d+)\."
     r"(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj)|mlp\.(gate|up|down)_proj)\.weight$"
+)
+VECTOR_PARAM_RE = re.compile(
+    r"^model\.language_model\.(?:norm\.weight|layers\.(\d+)\."
+    r"(?:linear_attn\.(dt_bias|A_log)|"
+    r"(input_layernorm|post_attention_layernorm|pre_feedforward_layernorm|post_feedforward_layernorm)\.weight|"
+    r"(layer_scalar)))$"
 )
 
 
@@ -41,6 +49,24 @@ def module_name(layer: int, proj: str) -> str:
     if proj in MLP_PROJ:
         return f"{PREFIX}layers.{layer}.mlp.{proj}.weight"
     raise ValueError(f"unknown projection {proj!r}")
+
+
+def vector_name(layer: int | None, param: str) -> str:
+    """Canonical parameter name of an editable 1D parameter (e.g. `vector_name(0, "dt_bias")`,
+    `vector_name(5, "layer_scalar")`, `vector_name(None, "norm")`)."""
+    if param == "norm":
+        if layer is not None:
+            raise ValueError("final norm takes layer=None")
+        return f"{PREFIX}norm.weight"
+    if layer is None:
+        raise ValueError(f"layer is required for parameter {param!r}")
+    if param in LINEAR_ATTN_VECTORS:
+        return f"{PREFIX}layers.{int(layer)}.linear_attn.{param}"
+    if param == "layer_scalar":
+        return f"{PREFIX}layers.{int(layer)}.layer_scalar"
+    if param in NORM_PARAMS:
+        return f"{PREFIX}layers.{int(layer)}.{param}.weight"
+    raise ValueError(f"unknown 1D parameter {param!r}")
 
 
 def parse_module(name: str) -> tuple[int, str]:
@@ -236,3 +262,47 @@ class ModelSpec:
             return True
         except ValueError:
             return False
+
+    def vector_shape(self, name: str) -> tuple[int, ...]:
+        """Shape `(d,)` of an editable 1D parameter (e.g. `linear_attn.dt_bias`, `A_log`, norms, `layer_scalar`)."""
+        n = canonical(name)
+        m = VECTOR_PARAM_RE.match(n)
+        if not m:
+            raise ValueError(f"not a canonical editable 1D parameter: {name!r}")
+        if n == f"{PREFIX}norm.weight":
+            return (self.hidden,)
+        layer = int(m.group(1))
+        if not 0 <= layer < self.n_layers:
+            raise ValueError(f"layer {layer} out of range")
+        la_vec, norm_p, scalar_p = m.group(2), m.group(3), m.group(4)
+        if la_vec:
+            if self.has_self_attn(layer) or not self.linear_num_value_heads:
+                raise ValueError(f"layer {layer} is not a linear-attention layer: it has no {la_vec}")
+            return (self.linear_num_value_heads,)
+        if scalar_p:
+            if self.arch != "gemma4":
+                raise ValueError(f"{self.arch} has no layer_scalar")
+            return (1,)
+        if norm_p in ("pre_feedforward_layernorm", "post_feedforward_layernorm") and self.arch != "gemma4":
+            raise ValueError(f"{self.arch} has no {norm_p}")
+        return (self.hidden,)
+
+    def is_editable_vector(self, name: str) -> bool:
+        try:
+            self.vector_shape(name)
+            return True
+        except ValueError:
+            return False
+
+    def editable_vectors(self) -> list[str]:
+        """Every editable 1D parameter (layer norms, Qwen3.5 `dt_bias`/`A_log`, Gemma 4 `layer_scalar`, final norm)."""
+        out = []
+        for i in range(self.n_layers):
+            if not self.has_self_attn(i) and self.linear_num_value_heads:
+                out += [vector_name(i, p) for p in LINEAR_ATTN_VECTORS]
+            out += [vector_name(i, "input_layernorm"), vector_name(i, "post_attention_layernorm")]
+            if self.arch == "gemma4":
+                out += [vector_name(i, "pre_feedforward_layernorm"), vector_name(i, "post_feedforward_layernorm"),
+                        vector_name(i, "layer_scalar")]
+        out.append(vector_name(None, "norm"))
+        return out

@@ -14,10 +14,13 @@ def get_backend(name: str, model_dir=None, dtype: str | None = "bfloat16", devic
     """Instantiate a backend by name; loads the model when model_dir is given."""
     arch = detect_arch(read_config(model_dir)) if model_dir is not None else "gemma4"
     if arch == "qwen3_5":
-        if name != "mlx":
-            raise NotImplementedError("Qwen3.5 is supported by the mlx backend only")
-        from .mlx_qwen_backend import MLXQwenBackend
-        return MLXQwenBackend(model_dir, dtype=dtype, device=device, **kw)
+        if name == "mlx":
+            from .mlx_qwen_backend import MLXQwenBackend
+            return MLXQwenBackend(model_dir, dtype=dtype, device=device, **kw)
+        if name == "torch":
+            from .torch_qwen_backend import TorchQwenBackend
+            return TorchQwenBackend(model_dir, dtype=dtype, device=device, **kw)
+        raise ValueError(f"unknown backend {name!r} (mlx | torch)")
     if name == "mlx":
         from .mlx_backend import MLXBackend
         return MLXBackend(model_dir, dtype=dtype, device=device, **kw)

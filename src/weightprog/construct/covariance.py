@@ -25,34 +25,68 @@ from ..names import module_name
 
 
 def second_moment(be, texts: Iterable[Sequence[int] | str], layer: int, bos: str | None = "<bos>",
-                  stride: int = 1, skip: int = 1, *, space: str = "mlp") -> tuple[np.ndarray, int]:
-    """Sum of k k^T over positions of `texts` (token ids or strings) for layer `layer`, divided by the number of
-    positions. Returns (C [d, d] float64, n_positions).
+                  stride: int = 1, skip: int = 1, *, space: str = "mlp",
+                  text_weights: Sequence[float] | None = None,
+                  extra_positions: Sequence[tuple[Sequence[int], Sequence[int], float]] | None = None
+                  ) -> tuple[np.ndarray, int]:
+    """Weighted second moment E[k k^T] over positions of `texts` (token ids or strings) for layer `layer`.
+    Returns `(C [d, d] float64, n_positions)`.
 
-    `space="mlp"` (default): GeGLU/SwiGLU activations entering `down_proj` ([d_ff, d_ff], ~840 MB on E4B).
-    `space="mlp_input"`: pre-MLP normed residual entering `gate_proj`/`up_proj` ([H, H], ~52 MB on E4B, 16x smaller
-    and matches `unit_patch` / `unit_detector`)."""
+    - `space="mlp"` (default): GeGLU/SwiGLU activations entering `down_proj` ([d_ff, d_ff], ~840 MB on E4B).
+    - `space="mlp_input"`: pre-MLP normed residual entering `gate_proj`/`up_proj` ([H, H], ~52 MB on E4B, 16x smaller
+      and matches `unit_patch` / `unit_detector`).
+    - `text_weights`: optional per-text scalar weight aligned with `texts`.
+    - `extra_positions`: optional list of `(ids, positions, weight)` tuples to up-weight specific high-risk syntactic or
+      look-alike positions in the Gram matrix (e.g. attribute-access dots after non-target objects)."""
     if space not in ("mlp", "mlp_input"):
         raise ValueError(f"space must be 'mlp' or 'mlp_input', got {space!r}")
+    if hasattr(be, "remote_second_moment"):
+        return be.remote_second_moment(texts, layer, bos=bos, stride=stride, skip=skip, space=space,
+                                       text_weights=text_weights, extra_positions=extra_positions)
     from .units import mlp_input
 
+    text_list = list(texts)
+    if text_weights is not None and len(text_weights) != len(text_list):
+        raise ValueError("text_weights must match length of texts")
     tok = be.tokenizer
     b = tok.token_to_id(bos) if bos else None
     what = {"mlp"} if space == "mlp" else {"resid_mid"}
-    C, n = None, 0
-    for t in texts:
+    C, n, total_w = None, 0, 0.0
+    for idx, t in enumerate(text_list):
         ids = list(t) if not isinstance(t, str) else ([b] if b is not None else []) + tok.encode(t)
         pos = list(range(skip, len(ids), stride))
         if not pos:
             continue
+        w = 1.0 if text_weights is None else float(text_weights[idx])
+        if w < 0:
+            raise ValueError("weights must be non-negative")
+        if w == 0.0:
+            continue
         cap = be.capture(ids, pos, layers=[layer], what=what)
         X = (cap["mlp"][0].astype(np.float64) if space == "mlp"
              else mlp_input(be, cap["resid_mid"][0], layer))
-        C = X.T @ X if C is None else C + X.T @ X
+        term = w * (X.T @ X)
+        C = term if C is None else C + term
         n += len(pos)
-    if C is None:
+        total_w += w * len(pos)
+    if extra_positions:
+        for ids, pos_seq, weight in extra_positions:
+            pos = [int(p) for p in pos_seq]
+            w = float(weight)
+            if not pos or w == 0.0:
+                continue
+            if w < 0:
+                raise ValueError("extra_positions weights must be non-negative")
+            cap = be.capture(list(ids), pos, layers=[layer], what=what)
+            X = (cap["mlp"][0].astype(np.float64) if space == "mlp"
+                 else mlp_input(be, cap["resid_mid"][0], layer))
+            term = w * (X.T @ X)
+            C = term if C is None else C + term
+            n += len(pos)
+            total_w += w * len(pos)
+    if C is None or total_w == 0.0:
         raise ValueError("no positions")
-    return C / n, n
+    return C / total_w, n
 
 
 def kv_update(layer: int, K: np.ndarray, R: np.ndarray, C: np.ndarray, lam: float = 1.0, eps: float = 1e-4,

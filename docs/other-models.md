@@ -28,20 +28,27 @@ What to do:
     value itself; no softcap; a separate `lm_head`.
   - Before trusting any measurement, check that `capture` matches the native forward pass.
 
-## Qwen3.5 (MLX only)
+## Qwen3.5 / Qwen3.8 (MLX and PyTorch)
 
-`get_backend` / `open_model` pick `backends/mlx_qwen_backend.py` when `config.json` says `qwen3_5` (dense Qwen3.5; the
-Qwen3.8-27B config has the same type). Results on the real Qwen3.5-9B: [real-model-validation.md](real-model-validation.md).
+`get_backend` / `open_model` pick `backends/mlx_qwen_backend.py` (MLX) or `backends/torch_qwen_backend.py` (PyTorch
+CUDA/CPU) when `config.json` says `qwen3_5` (dense Qwen3.5 `0.8B`–`27B` and `Qwen3.8-27B` share this architecture).
+Results on the real Qwen3.5-9B: [real-model-validation.md](real-model-validation.md).
 
 - **Layer:** `h = x + attn(input_layernorm(x))`, `out = h + mlp(post_attention_layernorm(h))`. No post-norm, layer scalar,
   per-layer input or softcap; the MLP is SwiGLU and `lm_head` is separate. `capture` has no `pli`.
-- **Editable:** `mlp.{gate,up,down}_proj` in every layer; `self_attn.{q,k,v,o}_proj` in full-attention layers only (every
-  fourth). `q_proj` is twice as wide because it also computes the output gate. The Gated DeltaNet projections
-  (`linear_attn.*`) are not editable. `attn` capture exists on full-attention layers only.
+- **Editable:** `mlp.{gate,up,down}_proj` in every layer; `self_attn.{q,k,v,o}_proj` in full-attention layers (every
+  fourth); all five 2D Gated DeltaNet projections (`linear_attn.{in_proj_qkv,in_proj_z,in_proj_b,in_proj_a,out_proj}`)
+  in linear-attention layers; plus 1D parameters (`linear_attn.{dt_bias,A_log}`, layer norms, final `norm`) via
+  `vector_edit` / `ModuleEdit.vector`. `q_proj` is twice as wide because it also computes the output gate. `attn`
+  capture exists on full-attention layers only.
+- **RMSNorm convention:** Hugging Face Qwen3.5 checkpoints store zero-centered RMSNorm weights (`w - 1`) for
+  `input_layernorm`, `post_attention_layernorm`, `q_norm`, `k_norm`, and final `norm` (not `linear_attn.norm`). Both
+  `MLXQwenBackend` and `TorchQwenBackend` return effective multiplicative weights (`w`) from `read_weight`, so
+  `mlp_input`, `LogitPath`, `predict_logit_shift`, and `embedding_readout` match identically across backends.
 - **Where an edit acts:** there is no KV-sharing tail. Only the last layer's MLP is output-local; an edit in an earlier layer
   also changes what later positions read.
-- **Constructors:** `residual_write_value` returns `delta` itself, `residual_write_direction` the direction itself,
-  `unit_gain` is `1 / rms(h)`. `second_moment` on the 9B (12,288 units) holds 1.2 GB.
-- **Not supported:** torch, quantised checkpoints, mixture-of-experts, `LogitPath.from_reader` (the file stores norms as
-  weight - 1). `export_peft` into a Qwen model is untested.
+- **Constructors:** `residual_write_value` returns `delta` itself, `unit_gain` is `1 / rms(h)`. `second_moment` on the
+  9B (12,288 units) holds 1.2 GB (`space="mlp_input"` is `9×` smaller at `[4096, 4096]`).
+- **Not supported:** quantised checkpoints, mixture-of-experts, `LogitPath.from_reader` (use `LogitPath.from_backend`).
+  `export_peft` exports 2D linear projections only (untested on Qwen) and rejects 1D vector edits.
 - **Cases:** Qwen writes pieces such as `.model` as one token, so a prefill ending in a bare `.` is an unnatural cut.

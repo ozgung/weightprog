@@ -66,8 +66,8 @@ def test_spec_and_names(q, qdir):
 
 
 def test_refusals(qdir, tmp_path):
-    with pytest.raises(NotImplementedError):
-        get_backend("torch", qdir)
+    with pytest.raises(ValueError):
+        get_backend("unknown", qdir)
     cfg = json.loads((qdir / "config.json").read_text())
     for change, err in [({"model_type": "qwen3_5_moe"}, ValueError), ({"quantization": {"bits": 8}}, NotImplementedError)]:
         (tmp_path / "config.json").write_text(json.dumps({**cfg, **change}))

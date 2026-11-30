@@ -24,7 +24,7 @@ from typing import Iterable, Iterator
 
 import numpy as np
 
-from .names import EDITABLE_RE, ModelSpec, canonical, file_stem
+from .names import EDITABLE_RE, VECTOR_PARAM_RE, ModelSpec, canonical, file_stem
 
 MAX_RANK = 512
 RESCALE_TOL = 1e-4
@@ -62,8 +62,8 @@ def compress_factors(B: np.ndarray, A: np.ndarray, max_rank: int | None = None,
 @dataclass
 class ModuleEdit:
     module: str
-    B: np.ndarray  # [out, r]
-    A: np.ndarray  # [r, in]
+    B: np.ndarray  # [out, r] for 2D linear projections, or [d] for 1D parameter edits (`ModuleEdit.vector`)
+    A: np.ndarray  # [r, in] for 2D linear projections, or [1] (scale factor) for 1D parameter edits
     meta: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -71,16 +71,36 @@ class ModuleEdit:
         self.B = np.asarray(self.B, dtype=np.float32)
         self.A = np.asarray(self.A, dtype=np.float32)
 
+    @classmethod
+    def vector(cls, module: str, delta: np.ndarray, meta: dict | None = None) -> "ModuleEdit":
+        """Create an additive 1D parameter edit `p' = p + delta` (e.g. `linear_attn.dt_bias`, `A_log`, norms,
+        `layer_scalar`). Stored in the same `.npz` format (`B = delta [d]`, `A = [1.0]`) so `EditSet`,
+        `matched_control`, `realised_fraction`, and `weightprog serve` handle it transparently."""
+        d = np.asarray(delta, dtype=np.float32).reshape(-1)
+        m = dict(meta or {})
+        m.setdefault("construct", "vector")
+        return cls(module, d, np.ones((1,), dtype=np.float32), m)
+
+    @property
+    def is_vector(self) -> bool:
+        return self.B.ndim == 1
+
     @property
     def rank(self) -> int:
+        if self.is_vector:
+            return 1
         return int(self.B.shape[1]) if self.B.ndim == 2 else -1
 
     @property
-    def shape(self) -> tuple[int, int]:
+    def shape(self) -> tuple[int, ...]:
+        if self.is_vector:
+            return (int(self.B.shape[0]),)
         return int(self.B.shape[0]), int(self.A.shape[1])
 
     def delta(self) -> np.ndarray:
-        """B @ A in float32 (what every backend adds to W in float32 before casting back)."""
+        """Additive delta in float32: `B @ A` [out, in] for 2D linears, or `B * A[0]` [d] for 1D parameters."""
+        if self.is_vector:
+            return self.B * self.A[0]
         return self.B @ self.A
 
     def scaled(self, factor: float) -> "ModuleEdit":
@@ -88,6 +108,8 @@ class ModuleEdit:
 
     def compressed(self, max_rank: int | None = None, rtol: float = 1e-6) -> "ModuleEdit":
         """Return an equivalent (or Frobenius-optimal rank-`max_rank`) ModuleEdit with minimal numerical rank."""
+        if self.is_vector:
+            return ModuleEdit.vector(self.module, self.delta(), dict(self.meta))
         B2, A2 = compress_factors(self.B, self.A, max_rank=max_rank, rtol=rtol)
         return ModuleEdit(self.module, B2, A2, dict(self.meta, rank=int(B2.shape[1]), compressed_from=self.rank))
 
@@ -106,11 +128,43 @@ class ModuleEdit:
         return cls(str(z["module"]), z["B"], z["A"], meta)
 
 
+def vector_edit(module: str, delta: np.ndarray, note: str = "") -> ModuleEdit:
+    """Convenience constructor for 1D parameter edits (`dt_bias`, `A_log`, norms, `layer_scalar`)."""
+    return ModuleEdit.vector(module, delta, {"construct": "vector", "note": note})
+
+
 def check_module(edit: ModuleEdit, spec: ModelSpec | None = None, weights=None, max_rank: int | None = MAX_RANK,
                  refuse_rescale: bool = False) -> dict:
-    """Validate one edit (allowed module, shapes, finite values, optional rank and whole-tensor rescale checks);
+    """Validate one edit (allowed 2D module or 1D parameter, shapes, finite values, optional rank and rescale checks);
     return its norm record (raises EditError)."""
     name = edit.module
+    is_vec = edit.is_vector
+    if is_vec:
+        if not VECTOR_PARAM_RE.match(name):
+            raise EditError(f"1D parameter not editable: {name}")
+        if spec is not None and not spec.is_editable_vector(name):
+            raise EditError(f"1D parameter not in this model: {name}")
+        if weights is not None and hasattr(weights, "__contains__") and name not in weights:
+            raise EditError(f"parameter not in the checkpoint: {name}")
+        if spec is not None:
+            want_shape = spec.vector_shape(name)
+        elif weights is not None:
+            ws = tuple(weights.shape(name))
+            want_shape = (1,) if ws == () else ws
+        else:
+            want_shape = edit.shape
+        if edit.B.ndim != 1 or edit.A.ndim != 1 or edit.A.shape != (1,) or edit.B.shape != want_shape:
+            raise EditError(f"shapes: need 1D delta {want_shape} and scale (1,), got {edit.B.shape} and {edit.A.shape}")
+        if not (np.isfinite(edit.B).all() and np.isfinite(edit.A).all()):
+            raise EditError("non-finite values")
+        D = edit.delta()
+        rec = {"module": name, "rank": 1, "is_vector": True, "delta_fro": float(np.linalg.norm(D))}
+        if weights is not None:
+            W = np.asarray(weights.get(name), dtype=np.float32).reshape(-1)
+            wn = float(np.linalg.norm(W))
+            rec.update(weight_fro=wn, rel_change=float(np.linalg.norm(D) / wn) if wn else float("inf"))
+        return rec
+
     if not EDITABLE_RE.match(name):
         raise EditError(f"module not editable: {name}")
     if spec is not None and not spec.is_editable(name):
@@ -163,11 +217,17 @@ class EditSet:
         self._e[e.module] = e
 
     def merge(self, e: ModuleEdit) -> None:
-        """Add `e` to this set; if its module is already edited, the two low-rank terms are summed (ranks add)."""
+        """Add `e` to this set; if its module is already edited, the two terms are summed."""
         if e.module not in self._e:
             self._e[e.module] = e
             return
         o = self._e[e.module]
+        if o.is_vector != e.is_vector:
+            raise EditError(f"cannot merge 1D vector edit with 2D matrix edit for {e.module}")
+        if o.is_vector:
+            self._e[e.module] = ModuleEdit.vector(e.module, o.delta() + e.delta(),
+                                                  {"construct": "merged", "parts": [o.meta, e.meta]})
+            return
         self._e[e.module] = ModuleEdit(e.module, np.concatenate([o.B, e.B], axis=1), np.concatenate([o.A, e.A], axis=0),
                                        {"construct": "merged", "parts": [o.meta, e.meta]})
 
@@ -266,13 +326,15 @@ def bf16_round(x: np.ndarray) -> np.ndarray:
 
 
 def realised_fraction(edits: "EditSet", read_weight, dtype: str = "bfloat16") -> dict[str, float]:
-    """Per module: ||W' - W||_F / ||B A||_F after the edit is cast back to the model's dtype. Small edits on a
-    bfloat16 model can be partly rounded away (W' = bf16(W + B A)); `predict_logit_shift` and an unmerged LoRA adapter
+    """Per module: ||W' - W||_F / ||delta||_F after the edit is cast back to the model's dtype. Small edits on a
+    bfloat16 model can be partly rounded away (W' = bf16(W + delta)); `predict_logit_shift` and an unmerged LoRA adapter
     do not see that loss, the edited model does. Values well below 1 mean: make the edit stronger or accept less."""
     out = {}
     for e in edits:
-        W = read_weight(e.module).astype(np.float32)
+        W = np.asarray(read_weight(e.module), dtype=np.float32)
         d = e.delta().astype(np.float32)
+        if e.is_vector and d.size == W.size and d.shape != W.shape:
+            d = d.reshape(W.shape)
         W2 = bf16_round(W + d) if dtype == "bfloat16" else (W + d)
         out[e.module] = float(np.linalg.norm(W2 - W) / max(np.linalg.norm(d), 1e-30))
     return out
@@ -319,6 +381,8 @@ def export_peft(edits: EditSet, out_dir: str | Path, base_model: str = "", modul
     out.mkdir(parents=True, exist_ok=True)
     tensors, targets, ranks = {}, [], {}
     for e in edits:
+        if e.is_vector:
+            raise EditError(f"PEFT LoRA export supports 2D linear projections only; cannot export 1D parameter {e.module}")
         if max_rank is not None and e.rank > max_rank:
             e = e.compressed(max_rank=max_rank)
         path = module_prefix + e.module.removeprefix("model.language_model.").removesuffix(".weight")

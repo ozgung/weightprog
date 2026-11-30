@@ -83,11 +83,19 @@ class SegmentResult:
 class Tokenizer:
     """Thin wrapper over `tokenizers.Tokenizer` (no special tokens added; specials decoded verbatim)."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, _tok=None):
         from tokenizers import Tokenizer as _T
 
+        if _tok is not None:
+            self._t = _tok
+            return
         p = Path(path)
         self._t = _T.from_file(str(p / "tokenizer.json" if p.is_dir() else p))
+
+    @classmethod
+    def from_str(cls, json_text: str) -> "Tokenizer":
+        from tokenizers import Tokenizer as _T
+        return cls(_tok=_T.from_str(json_text))
 
     def encode(self, text: str) -> list[int]:
         return self._t.encode(text, add_special_tokens=False).ids
@@ -200,6 +208,20 @@ class BackendBase:
             finally:
                 if originals:
                     self._restore(originals)
+
+    @contextlib.contextmanager
+    def replace_weights(self, weights: dict[str, np.ndarray]):
+        """Temporarily replace named model tensors with arbitrary numpy arrays, restoring originals bit for bit on exit.
+        Useful for full-tensor edits, corruption injection (H1/H2 self-repair), and structural ablations."""
+        if not weights:
+            yield {}
+            return
+        originals = self._replace(weights)
+        try:
+            yield originals
+        finally:
+            if originals:
+                self._restore(originals)
 
     def _seeds(self, draws: int, seeds):
         if seeds is None:

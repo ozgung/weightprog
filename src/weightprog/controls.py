@@ -24,6 +24,22 @@ def matched_control(src: EditSet, seed: int, support_matched: bool = False) -> E
     rng = np.random.default_rng(seed)
     out = EditSet()
     for e in src:  # sorted by file name, as the original globbed sorted(edit/*.npz)
+        if e.is_vector:
+            d = e.delta().astype(np.float32)
+            target = float(np.linalg.norm(d))
+            dr = rng.standard_normal(d.shape).astype(np.float32)
+            if support_matched:
+                dr[d == 0] = 0.0
+            nrm = float(np.linalg.norm(dr))
+            if nrm > 0 and target > 0:
+                dr *= target / nrm
+            else:
+                dr[:] = 0.0
+            meta = {"module": e.module, "rank": 1, "is_vector": True, "target_fro": target,
+                    "control_fro": float(np.linalg.norm(dr)), "seed": seed, "support_matched": bool(support_matched),
+                    "nonzero_rows": int((dr != 0).sum()), "source": e.meta.get("source", "")}
+            out.add(ModuleEdit.vector(e.module, dr, meta))
+            continue
         B, A = e.B.astype(np.float32), e.A.astype(np.float32)
         target = float(np.linalg.norm(B @ A))
         Br = rng.standard_normal(B.shape).astype(np.float32)

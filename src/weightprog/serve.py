@@ -86,17 +86,46 @@ def _decode_patch_resid(raw: dict | None) -> dict[int, dict[int, np.ndarray]] | 
     return {int(l): {int(p): _from_npy_bytes(base64.b64decode(b64)) for p, b64 in pm.items()} for l, pm in raw.items()}
 
 
+def _pack_weights_dict(weights: dict[str, np.ndarray]) -> bytes:
+    keys = list(weights.keys())
+    arrays: dict[str, np.ndarray] = {"__keys__": np.frombuffer(json.dumps(keys).encode("utf-8"), dtype=np.uint8)}
+    for i, k in enumerate(keys):
+        arrays[f"W_{i}"] = np.asarray(weights[k], dtype=np.float32)
+    return _npz_bytes(arrays)
+
+
+def _unpack_weights_dict(data: bytes) -> dict[str, np.ndarray]:
+    arrs = _from_npz_bytes(data)
+    keys = json.loads(arrs["__keys__"].tobytes().decode("utf-8"))
+    return {k: arrs[f"W_{i}"] for i, k in enumerate(keys)}
+
+
 class _ModelHTTPServer(HTTPServer):
     """Single-threaded HTTP server so every model call runs on the thread that loaded the backend
     (required by MLX 0.32+, whose Metal GPU streams are thread-local)."""
 
     allow_reuse_address = True
 
-    def __init__(self, addr, backend):
+    def __init__(self, addr, backend, *, base_replace: dict[str, np.ndarray] | None = None,
+                 max_passes: int | None = None):
         self.backend = backend
         self.lock = threading.Lock()
         self.registered_edits: dict[str, EditSet] = {}
+        self.registered_replacements: dict[str, dict[str, np.ndarray]] = {}
+        self.max_passes: int | None = None if max_passes is None else int(max_passes)
+        self.passes_used: int = 0
+        self._base_originals: dict | None = None
+        if base_replace:
+            self._base_originals = backend._replace(base_replace)
         super().__init__(addr, _Handler)
+
+    def server_close(self) -> None:
+        if self._base_originals:
+            try:
+                self.backend._restore(self._base_originals)
+            finally:
+                self._base_originals = None
+        super().server_close()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -117,14 +146,29 @@ class _Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         return self.rfile.read(n) if n > 0 else b""
 
+    def _consume_pass(self) -> bool:
+        if self.server.max_passes is not None and self.server.passes_used >= self.server.max_passes:
+            self._send_json(429, {"error": f"forward-pass budget exhausted ({self.server.passes_used}/{self.server.max_passes})"})
+            return False
+        self.server.passes_used += 1
+        return True
+
+    @contextlib.contextmanager
     def _edit_ctx(self, req: dict):
-        edit_id = req.get("edit_id")
-        if not edit_id:
-            return contextlib.nullcontext()
-        es = self.server.registered_edits.get(edit_id)
-        if es is None:
-            raise KeyError(f"unknown edit_id {edit_id!r}")
-        return self.server.backend.edits(es, unmerged=bool(req.get("unmerged", False)))
+        with contextlib.ExitStack() as stack:
+            rep_id = req.get("replace_id")
+            if rep_id:
+                w = self.server.registered_replacements.get(rep_id)
+                if w is None:
+                    raise KeyError(f"unknown replace_id {rep_id!r}")
+                stack.enter_context(self.server.backend.replace_weights(w))
+            edit_id = req.get("edit_id")
+            if edit_id:
+                es = self.server.registered_edits.get(edit_id)
+                if es is None:
+                    raise KeyError(f"unknown edit_id {edit_id!r}")
+                stack.enter_context(self.server.backend.edits(es, unmerged=bool(req.get("unmerged", False))))
+            yield
 
     def do_GET(self):  # noqa: N802
         be = self.server.backend
@@ -132,12 +176,19 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/health":
                 self._send_json(200, {"ok": True, "backend": be.name, "arch": be.spec.arch,
                                       "model_dir": str(be.model_dir), "dtype": getattr(be, "dtype", None)})
+            elif self.path == "/budget":
+                self._send_json(200, {"passes_used": self.server.passes_used, "max_passes": self.server.max_passes})
             elif self.path == "/spec":
+                from .names import read_config
                 with self.server.lock:
                     wn = be.weight_names()
+                cfg = read_config(be.model_dir)
                 self._send_json(200, {"model_dir": str(be.model_dir), "backend": be.name,
                                       "dtype": getattr(be, "dtype", None), "prefill_chunk": be.prefill_chunk,
-                                      "weight_names": wn})
+                                      "weight_names": wn, "config": cfg})
+            elif self.path == "/tokenizer":
+                tok_file = Path(be.model_dir) / "tokenizer.json"
+                self._send(200, tok_file.read_bytes(), "application/json")
             else:
                 self._send_json(404, {"error": f"unknown endpoint {self.path}"})
         except Exception as exc:  # noqa: BLE001
@@ -155,11 +206,23 @@ class _Handler(BaseHTTPRequestHandler):
                     self.server.registered_edits[eid] = es
                 self._send_json(200, {"edit_id": eid})
                 return
+            if self.path == "/register_replace":
+                w = _unpack_weights_dict(body)
+                rid = uuid.uuid4().hex[:16]
+                with self.server.lock:
+                    self.server.registered_replacements[rid] = w
+                self._send_json(200, {"replace_id": rid})
+                return
             req = json.loads(body.decode("utf-8")) if body else {}
             if self.path == "/drop_edit":
                 eid = req.get("edit_id")
                 with self.server.lock:
                     self.server.registered_edits.pop(eid, None)
+                self._send_json(200, {"ok": True})
+            elif self.path == "/drop_replace":
+                rid = req.get("replace_id")
+                with self.server.lock:
+                    self.server.registered_replacements.pop(rid, None)
                 self._send_json(200, {"ok": True})
             elif self.path == "/shutdown":
                 self._send_json(200, {"ok": True})
@@ -173,16 +236,36 @@ class _Handler(BaseHTTPRequestHandler):
                     arr = be.read_rows(req["name"], req["rows"])
                 self._send(200, _npy_bytes(arr), "application/octet-stream")
             elif self.path == "/logprobs":
-                with self.server.lock, self._edit_ctx(req):
-                    arr = be.logprobs(req["ids"], req["positions"])
+                with self.server.lock:
+                    if not self._consume_pass():
+                        return
+                    with self._edit_ctx(req):
+                        arr = be.logprobs(req["ids"], req["positions"])
                 self._send(200, _npy_bytes(arr), "application/octet-stream")
             elif self.path == "/capture":
                 patch_resid = _decode_patch_resid(req.get("patch_resid"))
-                with self.server.lock, self._edit_ctx(req):
-                    cap = be.capture(req["ids"], req["positions"], layers=req.get("layers", ()),
-                                     what=req.get("what", ("resid",)), attn_layers=req.get("attn_layers", ()),
-                                     patch_resid=patch_resid)
+                with self.server.lock:
+                    if not self._consume_pass():
+                        return
+                    with self._edit_ctx(req):
+                        cap = be.capture(req["ids"], req["positions"], layers=req.get("layers", ()),
+                                         what=req.get("what", ("resid",)), attn_layers=req.get("attn_layers", ()),
+                                         patch_resid=patch_resid)
                 self._send(200, _npz_bytes(cap), "application/octet-stream")
+            elif self.path == "/second_moment":
+                from .construct.covariance import second_moment as _sm
+                with self.server.lock:
+                    if not self._consume_pass():
+                        return
+                    with self._edit_ctx(req):
+                        extra = req.get("extra_positions")
+                        if extra is not None:
+                            extra = [(e[0], e[1], float(e[2])) for e in extra]
+                        C, n = _sm(be, req["texts"], int(req["layer"]), bos=req.get("bos", "<bos>"),
+                                   stride=int(req.get("stride", 1)), skip=int(req.get("skip", 1)),
+                                   space=req.get("space", "mlp"), text_weights=req.get("text_weights"),
+                                   extra_positions=extra)
+                self._send(200, _npz_bytes({"C": C, "n": np.array([n], dtype=np.int64)}), "application/octet-stream")
             elif self.path == "/decode_segments":
                 segs = []
                 for s in req["segments"]:
@@ -194,9 +277,12 @@ class _Handler(BaseHTTPRequestHandler):
                 sampling = Sampling(temperature=sp.get("temperature", SERVED.temperature),
                                     top_p=sp.get("top_p", SERVED.top_p),
                                     top_k=sp.get("top_k", SERVED.top_k))
-                with self.server.lock, self._edit_ctx(req):
-                    outs = be.decode_segments(req["ids"], segs, draws=req.get("draws", 1), seeds=req.get("seeds"),
-                                              sampling=sampling, abort_on_unclosed=req.get("abort_on_unclosed", True))
+                with self.server.lock:
+                    if not self._consume_pass():
+                        return
+                    with self._edit_ctx(req):
+                        outs = be.decode_segments(req["ids"], segs, draws=req.get("draws", 1), seeds=req.get("seeds"),
+                                                  sampling=sampling, abort_on_unclosed=req.get("abort_on_unclosed", True))
                 ser = [[{"tokens": r.tokens, "closed": r.closed, "stop_id": r.stop_id, "skipped": r.skipped}
                         for r in draw] for draw in outs]
                 self._send_json(200, {"draws": ser})
@@ -206,18 +292,22 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
 
-def start_server(backend, host: str = "127.0.0.1", port: int = 0) -> tuple[_ModelHTTPServer, threading.Thread, str]:
+def start_server(backend, host: str = "127.0.0.1", port: int = 0, *,
+                 base_replace: dict[str, np.ndarray] | None = None,
+                 max_passes: int | None = None) -> tuple[_ModelHTTPServer, threading.Thread, str]:
     """Start a background HTTP model server wrapping `backend`. Returns `(server, thread, url)`."""
-    srv = _ModelHTTPServer((host, port), backend)
+    srv = _ModelHTTPServer((host, port), backend, base_replace=base_replace, max_passes=max_passes)
     actual_port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     return srv, th, f"http://{host}:{actual_port}"
 
 
-def serve_forever(backend, host: str = "127.0.0.1", port: int = 8765) -> None:
+def serve_forever(backend, host: str = "127.0.0.1", port: int = 8765, *,
+                  base_replace: dict[str, np.ndarray] | None = None,
+                  max_passes: int | None = None) -> None:
     """Run the HTTP model server in the foreground until Ctrl-C or `POST /shutdown`."""
-    srv = _ModelHTTPServer((host, port), backend)
+    srv = _ModelHTTPServer((host, port), backend, base_replace=base_replace, max_passes=max_passes)
     actual_port = srv.server_address[1]
     print(f"WEIGHTPROG_SERVER=http://{host}:{actual_port}", flush=True)
     try:
@@ -229,7 +319,8 @@ def serve_forever(backend, host: str = "127.0.0.1", port: int = 8765) -> None:
 
 
 class RemoteBackend(BackendBase):
-    """Client implementing the full `Backend` protocol over a running `weightprog serve` HTTP server."""
+    """Client implementing the full `Backend` protocol over a running `weightprog serve` HTTP server
+    (works both locally and over SSH tunnels to remote GPUs without needing a local checkpoint copy)."""
 
     name = "remote"
 
@@ -238,12 +329,17 @@ class RemoteBackend(BackendBase):
         self.timeout = float(timeout)
         self._active_edit_id: str | None = None
         self._active_unmerged: bool = False
+        self._active_replace_id: str | None = None
         info = self._get_json("/spec")
         self.model_dir = Path(info["model_dir"])
         self.dtype = info.get("dtype")
         self.prefill_chunk = int(info.get("prefill_chunk", 2048))
-        self.spec = ModelSpec.from_config(self.model_dir)
-        self.tokenizer = Tokenizer(self.model_dir)
+        cfg = info.get("config")
+        self.spec = ModelSpec.from_config(cfg if cfg is not None else self.model_dir)
+        if (self.model_dir / "tokenizer.json").is_file():
+            self.tokenizer = Tokenizer(self.model_dir)
+        else:
+            self.tokenizer = Tokenizer.from_str(self._request("GET", "/tokenizer").decode("utf-8"))
         self._weight_names = list(info["weight_names"])
 
     def _request(self, method: str, path: str, body: bytes | None = None, content_type: str = "application/json") -> bytes:
@@ -264,9 +360,12 @@ class RemoteBackend(BackendBase):
         return self._request("POST", path, json.dumps(payload).encode("utf-8"), "application/json")
 
     def _edit_fields(self) -> dict:
-        if self._active_edit_id is None:
-            return {}
-        return {"edit_id": self._active_edit_id, "unmerged": self._active_unmerged}
+        out = {}
+        if self._active_edit_id is not None:
+            out.update({"edit_id": self._active_edit_id, "unmerged": self._active_unmerged})
+        if self._active_replace_id is not None:
+            out["replace_id"] = self._active_replace_id
+        return out
 
     def load(self, model_dir, dtype: str = "bfloat16", device: str | None = None):
         return self
@@ -274,8 +373,42 @@ class RemoteBackend(BackendBase):
     def health(self) -> dict:
         return self._get_json("/health")
 
+    def budget(self) -> dict:
+        return self._get_json("/budget")
+
     def shutdown(self) -> None:
         self._post_json("/shutdown", {})
+
+    @contextlib.contextmanager
+    def replace_weights(self, weights: dict[str, np.ndarray]):
+        if not weights:
+            yield {}
+            return
+        prev_id = self._active_replace_id
+        res = json.loads(self._request("POST", "/register_replace", _pack_weights_dict(weights),
+                                       "application/octet-stream").decode("utf-8"))
+        rid = res["replace_id"]
+        self._active_replace_id = rid
+        try:
+            yield {"replace_id": rid}
+        finally:
+            self._active_replace_id = prev_id
+            try:
+                self._post_json("/drop_replace", {"replace_id": rid})
+            except Exception:  # noqa: BLE001
+                pass
+
+    def remote_second_moment(self, texts, layer: int, bos: str | None = "<bos>", stride: int = 1, skip: int = 1,
+                             *, space: str = "mlp", text_weights=None, extra_positions=None) -> tuple[np.ndarray, int]:
+        ser_texts = [t if isinstance(t, str) else [int(x) for x in t] for t in texts]
+        ser_extra = None
+        if extra_positions is not None:
+            ser_extra = [[[int(x) for x in ids], [int(p) for p in pos], float(w)] for ids, pos, w in extra_positions]
+        payload = {"texts": ser_texts, "layer": int(layer), "bos": bos, "stride": int(stride), "skip": int(skip),
+                   "space": space, "text_weights": None if text_weights is None else [float(w) for w in text_weights],
+                   "extra_positions": ser_extra, **self._edit_fields()}
+        arrs = _from_npz_bytes(self._post_json("/second_moment", payload))
+        return arrs["C"], int(arrs["n"][0])
 
     @contextlib.contextmanager
     def edits(self, edit_set, *, unmerged: bool = False):

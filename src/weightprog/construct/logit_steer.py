@@ -107,9 +107,66 @@ def fit_gate(acts: np.ndarray, target: np.ndarray, weights: np.ndarray | None = 
     return a
 
 
+def embedding_readout(be, layer: int, targets: dict[int, float], eps: float = 1e-6) -> np.ndarray:
+    """Zero-shot detector vector r [H] in layer `layer`'s `mlp_input` space, dual to `logit_direction`.
+
+    Maps the logit-space token contrast `sum_t targets[t] * E[t]` backwards through `w_final` and the layer's
+    pre-MLP RMSNorm weight `w_pre` using damped inversion `w_pre / (w_pre^2 + eps)`. Returns a unit vector [H]
+    requiring zero training rows; useful standalone or as an axis in `contrast_subspace`."""
+    path = LogitPath.from_backend(be, layer)
+    ids = list(targets)
+    if not ids:
+        raise ValueError("targets must be non-empty")
+    weights = np.array([float(targets[t]) for t in ids], dtype=np.float64)
+    v = (weights[:, None] * path.E_rows(ids).astype(np.float64)).sum(axis=0) * path.w_final
+    w_pre = be.read_weight(f"{PRE}layers.{layer}.{be.spec.pre_mlp_norm}.weight").astype(np.float64)
+    r = v * w_pre / (w_pre * w_pre + float(eps))
+    n = float(np.linalg.norm(r))
+    if n == 0.0:
+        raise ValueError("zero readout direction")
+    return r / n
+
+
+def contrast_subspace(pos: np.ndarray, neg: np.ndarray, background: np.ndarray | None = None, *,
+                      extra_dirs: Sequence[np.ndarray] | None = None, include_constant: bool = True,
+                      lam: float = 1.0, tol: float = 1e-10) -> np.ndarray:
+    """Build a compact orthonormal subspace basis U [d, m] (`m << d`) for low-dimensional `fit_margin_gate(..., basis=U)`.
+
+    Combines:
+    1. Contrast axis: `mean(pos) - mean(neg)`.
+    2. Domain axis (when `background` is given): ridge direction separating `[pos, neg]` (+1) from `background` (-1).
+    3. Any caller-provided `extra_dirs` (e.g. `embedding_readout` or causal-patch directions).
+    4. Constant-readout bias axis (`constant_readout` over all supplied rows, when `include_constant=True`)."""
+    P = np.atleast_2d(np.asarray(pos, dtype=np.float64))
+    N = np.atleast_2d(np.asarray(neg, dtype=np.float64))
+    if P.shape[1] != N.shape[1]:
+        raise ValueError("pos and neg must have the same feature width")
+    cols: list[np.ndarray] = [P.mean(axis=0) - N.mean(axis=0)]
+    all_parts = [P, N]
+    if background is not None:
+        B = np.atleast_2d(np.asarray(background, dtype=np.float64))
+        all_parts.append(B)
+        X_dom = np.vstack([P, N, B])
+        y_dom = np.concatenate([np.ones(len(P) + len(N)), -np.ones(len(B))])
+        cols.append(ridge(X_dom, y_dom, lam=lam))
+    if extra_dirs:
+        for v in extra_dirs:
+            cols.append(np.asarray(v, dtype=np.float64).reshape(-1))
+    if include_constant:
+        X_all = np.vstack(all_parts)
+        cols.append(ridge(X_all, np.ones(len(X_all), dtype=np.float64), lam=lam))
+    M = np.column_stack(cols)
+    U, s, _ = np.linalg.svd(M, full_matrices=False)
+    if len(s) == 0 or s[0] <= 0.0:
+        raise ValueError("degenerate contrast subspace")
+    keep = s > tol * s[0]
+    return U[:, keep]
+
+
 def fit_margin_gate(acts: np.ndarray, labels: np.ndarray, weights: np.ndarray | None = None, lam: float = 1.0,
                     pos_margin: float = 1.0, neg_margin: float = 1.0, support: Sequence[int] | None = None,
-                    d_ff: int | None = None, max_iter: int = 25, tol: float = 1e-6) -> np.ndarray:
+                    d_ff: int | None = None, max_iter: int = 25, tol: float = 1e-6, *,
+                    basis: np.ndarray | None = None) -> np.ndarray:
     """Half-space (squared-hinge) gate on captured activations, solved by exact active-set Newton steps over `ridge`.
 
     Unlike equality `fit_gate` (which penalises `acts @ g > 1` on strong positives and leaks residual error onto keep
@@ -118,11 +175,24 @@ def fit_margin_gate(acts: np.ndarray, labels: np.ndarray, weights: np.ndarray | 
       - `acts[i] @ g <= -neg_margin` on keep / ordinary rows (`labels[i] <= 0`)
     Rows safely beyond their margin incur zero penalty—ideal for GeGLU / SwiGLU `unit_patch` (where `neg_margin=2.5`
     places keep rows deep inside `gelu` / `silu`'s ~0 dead zone) when equality ridge leaks onto near-tie keep prompts.
+
+    With `basis` U [d, m] (e.g. from `contrast_subspace`), solves the convex problem inside `span(U)` and lifts back
+    to `d`, avoiding small-N high-dimensional overfitting while preserving exact L2 regularization on `||g||^2`.
     Deterministic convex subproblem on fixed captured activations (no model forward/backward passes)."""
+    if support is not None and basis is not None:
+        raise ValueError("cannot specify both support and basis")
     X_full = np.asarray(acts, dtype=np.float64)
     d_ff = d_ff or X_full.shape[1]
-    cols = np.arange(d_ff) if support is None else np.asarray(support)
-    X = X_full[:, cols]
+    Q_basis = None
+    if basis is not None:
+        U = np.asarray(basis, dtype=np.float64)
+        if U.ndim != 2 or U.shape[0] != X_full.shape[1]:
+            raise ValueError(f"basis must have shape [{X_full.shape[1]}, m], got {U.shape}")
+        Q_basis, _ = np.linalg.qr(U, mode="reduced")
+        X = X_full @ Q_basis
+    else:
+        cols = np.arange(d_ff) if support is None else np.asarray(support)
+        X = X_full[:, cols]
     pos = np.asarray(labels) > 0
     s = np.where(pos, 1.0, -1.0)
     m = np.where(pos, float(pos_margin), float(neg_margin))
@@ -155,6 +225,8 @@ def fit_margin_gate(acts: np.ndarray, labels: np.ndarray, weights: np.ndarray | 
         if alpha == 1.0 and np.array_equal(active, prev_active):
             break
 
+    if Q_basis is not None:
+        return Q_basis @ g
     out = np.zeros(d_ff, dtype=np.float64)
     out[cols] = g
     return out
@@ -394,3 +466,45 @@ def unit_gain(state: TailState) -> np.ndarray:
     m, h = state.mlp_out(), state.final_hidden()
     rms_m = np.sqrt((m * m).mean(-1) + eps) if state.path.post_norm else 1.0  # no post-norm: 1 / rms(h)
     return state.path.scalar / (rms_m * np.sqrt((h * h).mean(-1) + eps))
+
+
+def calibrate_amplitude(state: TailState, delta: np.ndarray, good_id: int, bad_id: int,
+                        target_margin_shift: float, *, lo: float = 0.0, hi: float = 1.0,
+                        max_hi: float = 1e4, tol: float = 1e-3, max_iter: int = 60,
+                        reduce: str = "median") -> tuple[float, float]:
+    """Exact 1D bisection for the scalar multiplier `alpha >= 0` on `delta` ([P, H] or [H]) so the exact `TailState`
+    margin shift `(logit[good_id] - logit[bad_id]) - base_margin` reaches `target_margin_shift` (through post-norm,
+    per-layer input, layer scalar, final norm, and softcap). Returns `(alpha, achieved_shift)`."""
+    if reduce not in ("median", "mean", "min"):
+        raise ValueError(f"reduce must be 'median', 'mean', or 'min', got {reduce!r}")
+    fn = {"median": np.median, "mean": np.mean, "min": np.min}[reduce]
+    D = np.broadcast_to(np.asarray(delta, dtype=np.float64), state.resid_mid.shape)
+    toks = [int(good_id), int(bad_id)]
+    lg0 = state.logits(toks)
+    m0 = lg0[:, 0] - lg0[:, 1]
+
+    def shift_of(alpha: float) -> float:
+        lg = state.logits(toks, alpha * D)
+        return float(fn((lg[:, 0] - lg[:, 1]) - m0))
+
+    target = float(target_margin_shift)
+    if target <= 0.0:
+        return 0.0, 0.0
+    a_lo, a_hi = float(lo), max(float(hi), float(lo) + 1e-6)
+    s_hi = shift_of(a_hi)
+    while s_hi < target and a_hi < max_hi:
+        a_lo = a_hi
+        a_hi = min(a_hi * 2.0, max_hi)
+        s_hi = shift_of(a_hi)
+    if s_hi < target:
+        return a_hi, s_hi
+    for _ in range(max_iter):
+        mid = 0.5 * (a_lo + a_hi)
+        s_mid = shift_of(mid)
+        if abs(s_mid - target) <= tol:
+            return mid, s_mid
+        if s_mid < target:
+            a_lo = mid
+        else:
+            a_hi = mid
+    return a_hi, shift_of(a_hi)
