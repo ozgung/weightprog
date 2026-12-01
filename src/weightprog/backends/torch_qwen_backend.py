@@ -70,9 +70,14 @@ class TorchQwenBackend(TorchBackend):
         if self.device == "auto":
             load_kw = {"dtype": tdt, "attn_implementation": self.attn_impl, "device_map": "auto"}
             if torch.cuda.is_available():
-                tot_gib = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-                gpu_cap = max(8, int(tot_gib) - 6)
-                load_kw["max_memory"] = {0: f"{gpu_cap}GiB", "cpu": "72GiB"}
+                n_gpu = torch.cuda.device_count()
+                reserve = 4 if n_gpu > 1 else 6
+                max_mem = {
+                    i: f"{max(8, int(torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)) - reserve)}GiB"
+                    for i in range(n_gpu)
+                }
+                max_mem["cpu"] = "72GiB"
+                load_kw["max_memory"] = max_mem
             self.model = transformers.Qwen3_5ForCausalLM.from_pretrained(self.model_dir, **load_kw).eval()
             self.lm = self.model.model
             self.device = str(_exec_device(

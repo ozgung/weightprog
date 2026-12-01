@@ -241,7 +241,7 @@ class TorchBackend(BackendBase):
         if top_k > 0 and top_k < lp.shape[-1]:
             kth = torch.topk(lp, top_k).values[-1]
             lp = torch.where(lp < kth, torch.full_like(lp, -float("inf")), lp)
-        probs = torch.softmax(lp / T, -1)
+        probs = torch.softmax(lp / T, -1).to(gen.device)
         return int(torch.multinomial(probs, 1, generator=gen))
 
     def decode_segments(self, ids, segments, draws=1, seeds=None, sampling=SERVED, abort_on_unclosed=True):
