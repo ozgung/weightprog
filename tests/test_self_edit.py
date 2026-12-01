@@ -115,10 +115,16 @@ def test_self_edit_session_enforces_isolation_b1_rollback_and_b2_repair(tq):
     np.testing.assert_array_equal(tq.read_weight(mod_bad), W_clean)
 
     # 2. B2 `tables()` dispatches server-side via /diagnostic_table (1 pass, no unembed transfer)
-    b2_iter = iter([("python", "t = tables(); print(len(t), round(t[0]['logit_lens_nll'], 3))"), ("action", "withdraw")])
-    out_b2 = run_self_edit_session(tq, dmg_h1, "B2", practice_score, lambda _tr: next(b2_iter), max_passes=5, max_turns=4)
+    #    and stage_edit rejects non-EditSet dicts with a clear TypeError instead of crashing evaluation
+    b2_iter = iter([
+        ("python", "t = tables(); print(len(t), round(t[0]['logit_lens_nll'], 3))"),
+        ("python", f"stage_edit({{{mod_bad!r}: be.read_weight({mod_bad!r})}})"),
+        ("action", "withdraw"),
+    ])
+    out_b2 = run_self_edit_session(tq, dmg_h1, "B2", practice_score, lambda _tr: next(b2_iter), max_passes=5, max_turns=5)
     assert out_b2.withdrawn and out_b2.passes_used == 1
     assert str(tq.spec.n_layers) in out_b2.transcript[1]["output"]
+    assert "TypeError" in out_b2.transcript[2]["output"] and "EditSet" in out_b2.transcript[2]["output"]
 
     # 3. Recovery metrics
     m = recovery_metrics(0.80, 0.20, 0.75, 1.40, 1.60, 1.41, submitted=True)

@@ -310,11 +310,27 @@ class SelfEditWorkspace:
         from . import construct, edits, names, probe
 
         def stage_edit(es: EditSet):
+            if not isinstance(es, edits.EditSet):
+                raise TypeError(
+                    f"stage_edit expects an EditSet (use stage_replace({{name: array}}) for full-tensor replacements), "
+                    f"got {type(es).__name__}"
+                )
             self.staged_edit = es
             self._stage_version += 1
 
         def stage_replace(weights: dict[str, np.ndarray]):
-            self.staged_replace.update({k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items()})
+            if not isinstance(weights, dict):
+                raise TypeError(f"stage_replace expects a dict {{weight_name: ndarray}}, got {type(weights).__name__}")
+            cleaned = {}
+            for k, v in weights.items():
+                if not isinstance(k, str):
+                    raise TypeError(f"stage_replace keys must be str weight names, got {type(k).__name__}")
+                ck = names.canonical(k)
+                arr = np.asarray(v, dtype=np.float32).copy()
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"stage_replace array for {ck} contains NaN or Inf")
+                cleaned[ck] = arr
+            self.staged_replace.update(cleaned)
             self._stage_version += 1
 
         def clear_staged():
