@@ -370,10 +370,21 @@ class SelfEditWorkspace:
             yield
 
     def exec_python(self, code: str) -> str:
+        import ast
+
         buf = io.StringIO()
         try:
+            tree = ast.parse(code, "<self_edit>", "exec")
+            last_expr = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last_expr = ast.Expression(tree.body.pop().value)
             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                exec(compile(code, "<self_edit>", "exec"), self._ns)  # noqa: S102
+                if tree.body:
+                    exec(compile(tree, "<self_edit>", "exec"), self._ns)  # noqa: S102
+                if last_expr is not None:
+                    val = eval(compile(last_expr, "<self_edit>", "eval"), self._ns)  # noqa: S307
+                    if val is not None:
+                        print(repr(val))
         except Exception:  # noqa: BLE001
             buf.write(traceback.format_exc())
         return buf.getvalue()[:10000]

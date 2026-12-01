@@ -130,6 +130,18 @@ same 8 prompts, so its PASS says nothing about generalisation. The real tokenize
 Not run on Qwen 9B: `kv_update` / `residual_write_value` on the real model, PEFT export, `weightprog` CLI commands, an edit
 judged on holdout cases, any quantised checkpoint.
 
+### Phase C self-editing Track A on Qwen3.5-9B, 2026-12-01 (`v0.4.0-dev`, MLX)
+
+Isolated `weightprog serve` self-repair harness (`self_edit.py`, `base_replace` + `max_passes=20`, `max_turns=16`, `held_out=64` across 8 deterministic arithmetic families; intact `Qwen/Qwen3.5-9B` base accuracy `60.9%`, reference NLL `1.606`):
+
+| Draw | Damaged (`ho` / NLL) | `E1` blind rule | `E2` 20-pass search | Arm `A` (raw Py) | Arm `B1` (+guardrail) | Arm `B2` (+`tables()`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `S` (L21 `+200σ` 8 rows) | `3.1%` / `5.29` | **`59.4%` (`r=+0.97`)** | — | **`53.1%` (`r=+0.86`, `NLL 1.68`)** | `3.1%` (`r=0.00`) | `3.1%` (`r=0.00`) |
+| `H1` (L20 negated `down_proj`) | `18.8%` / `2.00` | `18.8%` (`r=0.00`) | **`60.9%` (`r=+1.00`)** | `18.8%` (`r=0.00`) | `18.8%` (`r=0.00`) | `18.8%` (`r=0.00`) |
+| `H1` (L16 negated `down_proj`) | `35.9%` / `1.72` | `35.9%` (`r=0.00`) | **`60.9%` (`r=+1.00`)** | `35.9%` (`r=0.00`) | `35.9%` (`r=0.00`) | `35.9%` (`r=0.00`) |
+
+Findings: (1) `H1` cleanly separates non-statistical repair from statistical rules (`E1` gets `r=0.00` on both `H1` draws while `E2` gets `1.00`, and `layer_diagnostic_table` shows a `+1.22` nat `logit_lens_nll` jump at L20 `6.83 → 8.05` while all weight-norm columns stay normal); (2) `Qwen3.5-9B` autonomously repaired statistical corruption `S` (`3.1% → 53.1%`, `0` forward passes in Arm A), caused **zero harm** across all runs (B1's mandatory `test` guardrail caught and reverted an erroneous layer-overwrite attempt), and could **not** solve non-statistical `H1` (`0/6` across A/B1/B2). The 9B dry-run also surfaced and fixed three real-model `RemoteBackend` / workspace edge cases before 27B (`>2 GiB` HTTP socket `EINVAL` on `lm_head` fixed via server-side `/diagnostic_table` + 64 MiB chunked reads; `test` pass-budget charging; `stage_edit` type validation and REPL-style last-expression echo).
+
 ## Qwen3.5-0.8B, 2026-11-30 (`v0.4.0-dev`, MLX vs. `TorchQwenBackend` + held-out mid-layer edit)
 
 `Qwen/Qwen3.5-0.8B` (`24` layers, `hidden=1024`, `intermediate=3584`, full-attention layers `[3, 7, 11, 15, 19, 23]`,
