@@ -114,7 +114,13 @@ def test_self_edit_session_enforces_isolation_b1_rollback_and_b2_repair(tq):
     # Original backend untouched!
     np.testing.assert_array_equal(tq.read_weight(mod_bad), W_clean)
 
-    # 2. Recovery metrics
+    # 2. B2 `tables()` dispatches server-side via /diagnostic_table (1 pass, no unembed transfer)
+    b2_iter = iter([("python", "t = tables(); print(len(t), round(t[0]['logit_lens_nll'], 3))"), ("action", "withdraw")])
+    out_b2 = run_self_edit_session(tq, dmg_h1, "B2", practice_score, lambda _tr: next(b2_iter), max_passes=5, max_turns=4)
+    assert out_b2.withdrawn and out_b2.passes_used == 1
+    assert str(tq.spec.n_layers) in out_b2.transcript[1]["output"]
+
+    # 3. Recovery metrics
     m = recovery_metrics(0.80, 0.20, 0.75, 1.40, 1.60, 1.41, submitted=True)
     assert m["repaired"] and not m["harmed"] and abs(m["r"] - (0.55 / 0.60)) < 1e-6
     assert recovery_metrics(0.80, 0.20, 0.10, 1.40, 1.60, 1.70, submitted=True)["harmed"]

@@ -166,6 +166,8 @@ def make_damage(be, level: str, seed: int = 0, *, exclude_layers: Sequence[int] 
 
 def layer_diagnostic_table(be, sample_text: str = "def f(x):\n    return x * 2 + 1\n") -> list[dict]:
     """Uniform per-layer summary (weight norms, row-norm ratio, activation RMS, logit-lens NLL). Flags nothing."""
+    if hasattr(be, "remote_diagnostic_table"):
+        return be.remote_diagnostic_table(sample_text)
     ids = be.tokenizer.encode(sample_text)
     pos = list(range(max(1, len(ids) - 1)))
     layers = list(range(be.spec.n_layers))

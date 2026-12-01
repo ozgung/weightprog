@@ -266,6 +266,14 @@ class _Handler(BaseHTTPRequestHandler):
                                    space=req.get("space", "mlp"), text_weights=req.get("text_weights"),
                                    extra_positions=extra)
                 self._send(200, _npz_bytes({"C": C, "n": np.array([n], dtype=np.int64)}), "application/octet-stream")
+            elif self.path == "/diagnostic_table":
+                from .self_edit import layer_diagnostic_table as _ldt
+                with self.server.lock:
+                    if not self._consume_pass():
+                        return
+                    with self._edit_ctx(req):
+                        rows = _ldt(be, sample_text=req.get("sample_text", "def f(x):\n    return x * 2 + 1\n"))
+                self._send_json(200, {"rows": rows})
             elif self.path == "/decode_segments":
                 segs = []
                 for s in req["segments"]:
@@ -348,7 +356,14 @@ class RemoteBackend(BackendBase):
             req.add_header("Content-Type", content_type)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.read()
+                # Read in 64 MiB chunks to avoid macOS/BSD socket.recv_into EINVAL on >2 GiB responses
+                chunks = []
+                while True:
+                    buf = resp.read(64 * 1024 * 1024)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                return b"".join(chunks)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"weightprog server {method} {path} failed ({exc.code}): {detail}") from exc
@@ -452,6 +467,11 @@ class RemoteBackend(BackendBase):
                    "attn_layers": [int(l) for l in attn_layers],
                    "patch_resid": _encode_patch_resid(patch_resid), **self._edit_fields()}
         return _from_npz_bytes(self._post_json("/capture", payload))
+
+    def remote_diagnostic_table(self, sample_text: str = "def f(x):\n    return x * 2 + 1\n") -> list[dict]:
+        """Compute `layer_diagnostic_table` server-side so the 4–5 GB unembedding matrix never crosses HTTP."""
+        raw = json.loads(self._post_json("/diagnostic_table", {"sample_text": sample_text, **self._edit_fields()}).decode("utf-8"))
+        return list(raw["rows"])
 
     def decode_segments(self, ids: Sequence[int], segments: Sequence[Generate | Force], draws: int = 1,
                         seeds: Sequence[int] | None = None, sampling: Sampling = SERVED,
