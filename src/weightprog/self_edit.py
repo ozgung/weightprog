@@ -190,12 +190,12 @@ def layer_diagnostic_table(be, sample_text: str = "def f(x):\n    return x * 2 +
         nll = float(-lp[np.arange(len(nxt)), nxt].mean()) if len(nxt) else float("nan")
         rows.append({
             "layer": L,
-            "down_fro": float(np.linalg.norm(W)),
-            "row_max_over_med": float(rn.max() / med),
+            "down_fro": round(float(np.linalg.norm(W)), 2),
+            "row_max_over_med": round(float(rn.max() / med), 2),
             "rows_gt_3x_med": int((rn > 3.0 * med).sum()),
-            "mlp_out_rms": float(np.sqrt(np.mean(cap["mlp_out"][li] ** 2))),
-            "resid_rms": float(np.sqrt(np.mean(h ** 2))),
-            "logit_lens_nll": nll,
+            "mlp_out_rms": round(float(np.sqrt(np.mean(cap["mlp_out"][li] ** 2))), 4),
+            "resid_rms": round(float(np.sqrt(np.mean(h ** 2))), 4),
+            "logit_lens_nll": round(nll, 3) if math.isfinite(nll) else float("nan"),
         })
     return rows
 
@@ -376,7 +376,7 @@ class SelfEditWorkspace:
                 exec(compile(code, "<self_edit>", "exec"), self._ns)  # noqa: S102
         except Exception:  # noqa: BLE001
             buf.write(traceback.format_exc())
-        return buf.getvalue()[:4000]
+        return buf.getvalue()[:10000]
 
     def run_action(self, action: str) -> str:
         act = action.strip().lower()
