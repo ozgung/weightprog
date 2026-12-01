@@ -108,9 +108,9 @@ class TorchBackend(BackendBase):
                         d_np = e.delta().astype(np.float32)
                         if d_np.size == p.numel() and tuple(d_np.shape) != tuple(p.shape):
                             d_np = d_np.reshape(tuple(p.shape))
-                        D = torch.from_numpy(d_np.copy()).to(self.device)
+                        D = torch.from_numpy(d_np.copy()).to(p.device)
                     else:
-                        D = torch.from_numpy(e.B.astype(np.float32)).to(self.device) @ torch.from_numpy(e.A.astype(np.float32)).to(self.device)
+                        D = torch.from_numpy(e.B.astype(np.float32)).to(p.device) @ torch.from_numpy(e.A.astype(np.float32)).to(p.device)
                     if tuple(D.shape) != tuple(p.shape):
                         raise ValueError(f"edit shape {tuple(D.shape)} != {tuple(p.shape)} for {e.module}")
                     originals.setdefault(e.module, p.data.clone())
@@ -133,7 +133,7 @@ class TorchBackend(BackendBase):
                     if tuple(v.shape) != tuple(p.shape):
                         raise ValueError(f"replacement shape {tuple(v.shape)} != {tuple(p.shape)} for {name}")
                     originals.setdefault(name, p.data.clone())
-                    p.data.copy_(torch.from_numpy(v.copy()).to(device=self.device, dtype=p.dtype))
+                    p.data.copy_(torch.from_numpy(v.copy()).to(device=p.device, dtype=p.dtype))
         except Exception:
             self._restore(originals)
             raise
@@ -175,12 +175,16 @@ class TorchBackend(BackendBase):
                 vec_orig = self._apply(vec_edits)
             for mod, (Bs, As) in grouped.items():
                 lin = self._resolve_linear(mod)
-                B_t = torch.from_numpy(np.concatenate(Bs, axis=1).T.copy()).to(self.device)
-                A_t = torch.from_numpy(np.concatenate(As, axis=0).T.copy()).to(self.device)
+                wdev = lin.weight.device
+                B_t = torch.from_numpy(np.concatenate(Bs, axis=1).T.copy()).to(wdev)
+                A_t = torch.from_numpy(np.concatenate(As, axis=0).T.copy()).to(wdev)
 
                 def _hook(_m, inp, out, _A_t=A_t, _B_t=B_t):
-                    dx = (inp[0].float() @ _A_t) @ _B_t
-                    return (out.float() + dx).to(out.dtype)
+                    x = inp[0].float()
+                    a = _A_t if _A_t.device == x.device else _A_t.to(x.device)
+                    b = _B_t if _B_t.device == x.device else _B_t.to(x.device)
+                    dx = (x @ a) @ b
+                    return (out.float() + dx.to(out.device)).to(out.dtype)
 
                 handles.append(lin.register_forward_hook(_hook))
         except Exception:

@@ -55,10 +55,20 @@ class TorchQwenBackend(TorchBackend):
         tdt = getattr(torch, _DT[dt_name])
         if not hasattr(transformers, "Qwen3_5ForCausalLM"):
             raise RuntimeError("installed transformers lacks Qwen3_5ForCausalLM")
-        self.model = transformers.Qwen3_5ForCausalLM.from_pretrained(
-            self.model_dir, dtype=tdt, attn_implementation=self.attn_impl
-        ).to(self.device).eval()
-        self.lm = self.model.model
+        if self.device == "auto":
+            load_kw = {"dtype": tdt, "attn_implementation": self.attn_impl, "device_map": "auto"}
+            if torch.cuda.is_available():
+                tot_gib = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                gpu_cap = max(8, int(tot_gib) - 6)
+                load_kw["max_memory"] = {0: f"{gpu_cap}GiB", "cpu": "72GiB"}
+            self.model = transformers.Qwen3_5ForCausalLM.from_pretrained(self.model_dir, **load_kw).eval()
+            self.lm = self.model.model
+            self.device = str(self.lm.embed_tokens.weight.device)
+        else:
+            self.model = transformers.Qwen3_5ForCausalLM.from_pretrained(
+                self.model_dir, dtype=tdt, attn_implementation=self.attn_impl
+            ).to(self.device).eval()
+            self.lm = self.model.model
         self.text_config = self.lm.config
         self.params = dict(self.model.named_parameters())
         self.params.update(dict(self.model.named_buffers()))
@@ -147,29 +157,41 @@ class TorchQwenBackend(TorchBackend):
             pe = lm.rotary_emb(h, rope_pos)
             pos = torch.tensor(pos_l, device=self.device)
             for i, layer in enumerate(lm.layers):
+                ldev = layer.input_layernorm.weight.device
+                if h.device != ldev:
+                    h = h.to(ldev)
+                pos_i = pos if pos.device == ldev else pos.to(ldev)
+                pe_i = pe if pe[0].device == ldev else (pe[0].to(ldev), pe[1].to(ldev))
+                tpos_i = text_pos if text_pos.device == ldev else text_pos.to(ldev)
                 want = i in layers
                 if want and "resid_pre" in what:
-                    keep["resid_pre"].append(f32(h[0, pos]))
+                    keep["resid_pre"].append(f32(h[0, pos_i]))
                 xa = layer.input_layernorm(h)
                 if i in attn_layers:
-                    keep["attn"].append(self._attn_weights_qwen(layer.self_attn, xa, pe, pos, L))
+                    keep["attn"].append(self._attn_weights_qwen(layer.self_attn, xa, pe_i, pos_i, L))
                 if layer.block_type == "linear_attention":
+                    m_lin = masks["linear_attention"]
+                    if m_lin is not None and m_lin.device != ldev:
+                        m_lin = m_lin.to(ldev)
                     a_out = layer.linear_attn(hidden_states=xa, cache_params=None,
-                                              attention_mask=masks["linear_attention"])
+                                              attention_mask=m_lin)
                 else:
-                    a_out, _ = layer.self_attn(hidden_states=xa, attention_mask=masks["full_attention"],
-                                               position_ids=text_pos, past_key_values=None, position_embeddings=pe)
+                    m_full = masks["full_attention"]
+                    if m_full is not None and m_full.device != ldev:
+                        m_full = m_full.to(ldev)
+                    a_out, _ = layer.self_attn(hidden_states=xa, attention_mask=m_full,
+                                               position_ids=tpos_i, past_key_values=None, position_embeddings=pe_i)
                 h = h + a_out
                 if want and "resid_mid" in what:
-                    keep["resid_mid"].append(f32(h[0, pos]))
+                    keep["resid_mid"].append(f32(h[0, pos_i]))
                 xm = layer.post_attention_layernorm(h)
                 mlp = layer.mlp
                 act = mlp.act_fn(mlp.gate_proj(xm)) * mlp.up_proj(xm)
                 if want and "mlp" in what:
-                    keep["mlp"].append(f32(act[0, pos]))
+                    keep["mlp"].append(f32(act[0, pos_i]))
                 mo = mlp.down_proj(act)
                 if want and "mlp_out" in what:
-                    keep["mlp_out"].append(f32(mo[0, pos]))
+                    keep["mlp_out"].append(f32(mo[0, pos_i]))
                 h = h + mo
                 if patch_resid and i in patch_resid:
                     hp = h.clone()
@@ -177,15 +199,20 @@ class TorchQwenBackend(TorchBackend):
                         hp[0, int(p_)] = torch.from_numpy(np.asarray(v, dtype=np.float32)).to(device=h.device, dtype=h.dtype)
                     h = hp
                 if want and "resid" in what:
-                    keep["resid"].append(f32(h[0, pos]))
+                    keep["resid"].append(f32(h[0, pos_i]))
             out = {"positions": np.array(pos_l), "layers": np.array(layers, dtype=np.int64),
                    "attn_layers": np.array(attn_layers, dtype=np.int64)}
             for k, v in keep.items():
                 if v:
                     out[k] = np.stack(v)
             if "logits" in what:
-                hn = lm.norm(h[0, pos])
-                lg = F.linear(hn, lm.embed_tokens.weight) if self.spec.tie_embeddings else self.model.lm_head(hn)
+                ndev = lm.norm.weight.device
+                h_pos = h[0, pos.to(h.device)].to(ndev)
+                hn = lm.norm(h_pos)
+                if self.spec.tie_embeddings:
+                    lg = F.linear(hn.to(lm.embed_tokens.weight.device), lm.embed_tokens.weight)
+                else:
+                    lg = self.model.lm_head(hn.to(self.model.lm_head.weight.device))
                 out["logits"] = f32(lg)
             return out
 
@@ -204,7 +231,7 @@ class TorchQwenBackend(TorchBackend):
         rep = q.shape[1] // k.shape[1]
         kk = k.repeat_interleave(rep, dim=1).float()
         s = (q[:, :, pos].float() @ kk.transpose(-1, -2)) * att.scaling
-        j = torch.arange(L, device=self.device)[None, :]
+        j = torch.arange(L, device=x.device)[None, :]
         allowed = j <= pos[:, None]
         s = torch.where(allowed[None, None], s, torch.full_like(s, -1e30))
         return torch.softmax(s, dim=-1)[0].cpu().numpy()
