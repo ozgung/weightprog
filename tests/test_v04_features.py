@@ -368,3 +368,76 @@ def test_remote_server_v04_features(tq, monkeypatch):
 
     # Original backend restored bit-for-bit after server_close()
     np.testing.assert_array_equal(tq.read_weight(mod), W_clean)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
+def test_torch_qwen_meta_cpu_offload_parity(tq, qdir):
+    import torch
+    from accelerate import dispatch_model
+
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available to test Accelerate meta-device CPU offload")
+
+    off = get_backend("torch", qdir, dtype="float32", device="mps")
+    n = off.spec.n_layers
+    dmap = {"model.embed_tokens": "mps", "model.rotary_emb": "mps", "model.norm": "cpu", "lm_head": "cpu"}
+    for i in range(n):
+        dmap[f"model.layers.{i}"] = "mps" if i < n // 2 else "cpu"
+    dispatch_model(off.model, device_map=dmap, main_device=torch.device("mps"))
+    off._bind_offloaded_params()
+
+    last = n - 1
+    lin_mid = max(n // 2, last - 1) if not off.spec.has_self_attn(last - 1) else max(n // 2, 0)
+    assert off.lm.layers[last].mlp.down_proj.weight.device.type == "meta"
+    assert off.model.lm_head.weight.device.type == "meta"
+
+    ids = tq.tokenizer.encode("def f(x):\n    return x * 2 + 1\n")
+    pos = [0, 3, len(ids) - 1]
+
+    # 1. logprobs parity
+    lp_ref = tq.logprobs(ids, pos)
+    lp_off = off.logprobs(ids, pos)
+    np.testing.assert_allclose(lp_off, lp_ref, atol=5e-4)
+
+    # 2. capture parity across both resident (L2) and meta-offloaded layers (lin_mid, last) + logits
+    cap_ref = tq.capture(ids, pos, layers=[2, lin_mid, last], what={"resid_mid", "mlp", "attn", "logits"}, attn_layers=[last])
+    cap_off = off.capture(ids, pos, layers=[2, lin_mid, last], what={"resid_mid", "mlp", "attn", "logits"}, attn_layers=[last])
+    for k in ("resid_mid", "mlp", "attn", "logits"):
+        np.testing.assert_allclose(cap_off[k], cap_ref[k], atol=5e-4, err_msg=k)
+
+    # 3. read_weight & read_rows on meta-offloaded parameters
+    mod_last = module_name(last, "down_proj")
+    for wname in (mod_last, vector_name(None, "norm"), "lm_head.weight"):
+        np.testing.assert_allclose(off.read_weight(wname), tq.read_weight(wname), atol=1e-6)
+    np.testing.assert_allclose(off.read_rows("lm_head.weight", [1, 5, 9]), tq.read_rows("lm_head.weight", [1, 5, 9]), atol=1e-6)
+
+    # 4. unmerged=True, unmerged=False, 1D vector_edit, and replace_weights on meta-offloaded modules + bit-exact restore
+    rng = np.random.default_rng(17)
+    H, I = off.spec.hidden, off.spec.intermediate[last]
+    e_down = ModuleEdit(mod_last, rng.standard_normal((H, 2)) * 0.05, rng.standard_normal((2, I)) * 0.05)
+    es_2d = EditSet([e_down])
+    for unm in (True, False):
+        with tq.edits(es_2d, unmerged=unm):
+            ref_e = tq.logprobs(ids, [len(ids) - 1])
+        with off.edits(es_2d, unmerged=unm):
+            off_e = off.logprobs(ids, [len(ids) - 1])
+        np.testing.assert_allclose(off_e, ref_e, atol=5e-4)
+        np.testing.assert_array_equal(off.logprobs(ids, pos), lp_off)
+
+    dt_name = vector_name(lin_mid, "dt_bias")
+    es_1d = EditSet([vector_edit(dt_name, np.full(off.spec.linear_num_value_heads, 0.5, dtype=np.float32))])
+    with tq.edits(es_1d, unmerged=True):
+        ref_1d = tq.logprobs(ids, [len(ids) - 1])
+    with off.edits(es_1d, unmerged=True):
+        off_1d = off.logprobs(ids, [len(ids) - 1])
+    np.testing.assert_allclose(off_1d, ref_1d, atol=5e-4)
+    np.testing.assert_array_equal(off.logprobs(ids, pos), lp_off)
+
+    w_clean = tq.read_weight(mod_last)
+    with tq.replace_weights({mod_last: -w_clean}):
+        ref_rep = tq.logprobs(ids, [len(ids) - 1])
+    with off.replace_weights({mod_last: -w_clean}):
+        off_rep = off.logprobs(ids, [len(ids) - 1])
+    np.testing.assert_allclose(off_rep, ref_rep, atol=5e-4)
+    np.testing.assert_array_equal(off.read_weight(mod_last), w_clean)
+    np.testing.assert_array_equal(off.logprobs(ids, pos), lp_off)

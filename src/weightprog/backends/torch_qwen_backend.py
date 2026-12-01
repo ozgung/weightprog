@@ -35,6 +35,18 @@ def _is_zero_centered_norm(name: str) -> bool:
     return c.endswith(_ZERO_CENTERED_SUFFIXES)
 
 
+def _exec_device(torch, mod, fallback):
+    """Return the non-meta execution device for a (possibly Accelerate-offloaded) module."""
+    hk = getattr(mod, "_hf_hook", None)
+    ed = getattr(hk, "execution_device", None) if hk is not None else None
+    if ed is not None and str(ed) != "meta":
+        return torch.device(ed)
+    for p in mod.parameters(recurse=True):
+        if p.device.type != "meta":
+            return p.device
+    return fallback
+
+
 class TorchQwenBackend(TorchBackend):
     arch = "qwen3_5"
 
@@ -63,7 +75,9 @@ class TorchQwenBackend(TorchBackend):
                 load_kw["max_memory"] = {0: f"{gpu_cap}GiB", "cpu": "72GiB"}
             self.model = transformers.Qwen3_5ForCausalLM.from_pretrained(self.model_dir, **load_kw).eval()
             self.lm = self.model.model
-            self.device = str(self.lm.embed_tokens.weight.device)
+            self.device = str(_exec_device(
+                torch, self.lm.embed_tokens, torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+            ))
         else:
             self.model = transformers.Qwen3_5ForCausalLM.from_pretrained(
                 self.model_dir, dtype=tdt, attn_implementation=self.attn_impl
@@ -72,6 +86,7 @@ class TorchQwenBackend(TorchBackend):
         self.text_config = self.lm.config
         self.params = dict(self.model.named_parameters())
         self.params.update(dict(self.model.named_buffers()))
+        self._bind_offloaded_params()
         self._pre = "model."
         self.dtype = str(tdt).removeprefix("torch.")
         return self
@@ -156,8 +171,9 @@ class TorchQwenBackend(TorchBackend):
             }
             pe = lm.rotary_emb(h, rope_pos)
             pos = torch.tensor(pos_l, device=self.device)
+            def_dev = torch.device(self.device)
             for i, layer in enumerate(lm.layers):
-                ldev = layer.input_layernorm.weight.device
+                ldev = _exec_device(torch, layer, def_dev)
                 if h.device != ldev:
                     h = h.to(ldev)
                 pos_i = pos if pos.device == ldev else pos.to(ldev)
@@ -206,13 +222,15 @@ class TorchQwenBackend(TorchBackend):
                 if v:
                     out[k] = np.stack(v)
             if "logits" in what:
-                ndev = lm.norm.weight.device
+                ndev = _exec_device(torch, lm.norm, h.device)
                 h_pos = h[0, pos.to(h.device)].to(ndev)
                 hn = lm.norm(h_pos)
                 if self.spec.tie_embeddings:
-                    lg = F.linear(hn.to(lm.embed_tokens.weight.device), lm.embed_tokens.weight)
+                    w_head = self._param("lm_head.weight")
+                    lg = F.linear(hn, w_head.to(device=hn.device, dtype=hn.dtype))
                 else:
-                    lg = self.model.lm_head(hn.to(self.model.lm_head.weight.device))
+                    hdev = _exec_device(torch, self.model.lm_head, hn.device)
+                    lg = self.model.lm_head(hn.to(hdev))
                 out["logits"] = f32(lg)
             return out
 

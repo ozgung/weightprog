@@ -68,9 +68,21 @@ class TorchBackend(BackendBase):
         self.text_config = self.lm.config
         self.params = dict(self.model.named_parameters())
         self.params.update(dict(self.model.named_buffers()))
+        self._bind_offloaded_params()
         self._pre = "model.language_model." if any(k.startswith("model.language_model.") for k in self.params) else "model."
         self.dtype = str(tdt).removeprefix("torch.")
         return self
+
+    def _bind_offloaded_params(self) -> None:
+        """Bind `meta` placeholders in `self.params` to Accelerate's backing CPU tensors (`weights_map.dataset`)."""
+        for mod in self.model.modules():
+            hk = getattr(mod, "_hf_hook", None)
+            wm = getattr(hk, "weights_map", None) if hk is not None else None
+            ds = getattr(wm, "dataset", wm) if wm is not None else None
+            if ds is not None:
+                for k in list(self.params):
+                    if self.params[k].device.type == "meta" and k in ds:
+                        self.params[k] = ds[k]
 
     def _key(self, name: str) -> str:
         return self._pre + canonical(name).removeprefix("model.language_model.")
@@ -175,7 +187,7 @@ class TorchBackend(BackendBase):
                 vec_orig = self._apply(vec_edits)
             for mod, (Bs, As) in grouped.items():
                 lin = self._resolve_linear(mod)
-                wdev = lin.weight.device
+                wdev = self._param(mod).device
                 B_t = torch.from_numpy(np.concatenate(Bs, axis=1).T.copy()).to(wdev)
                 A_t = torch.from_numpy(np.concatenate(As, axis=0).T.copy()).to(wdev)
 
